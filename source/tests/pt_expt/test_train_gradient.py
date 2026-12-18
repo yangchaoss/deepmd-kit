@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import os
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -10,6 +12,34 @@ from deepmd.pt_expt.train.gradient import (
 
 
 class TestClipGradNorm(unittest.TestCase):
+    def test_default_accumulation_precision_remains_float64(self) -> None:
+        p = torch.nn.Parameter(torch.zeros(2, dtype=torch.float32, device="cpu"))
+        p.grad = torch.tensor([3.0, 4.0], dtype=torch.float32, device="cpu")
+
+        with patch.dict(os.environ):
+            os.environ.pop("DP_GRADIENT_CLIP_PRECISION", None)
+            norm = clip_grad_norm_([p], max_norm=10.0)
+
+        self.assertEqual(norm.dtype, torch.float64)
+        self.assertAlmostEqual(norm.item(), 5.0, places=6)
+
+    def test_float32_accumulation_precision_is_selectable(self) -> None:
+        p = torch.nn.Parameter(torch.zeros(128, dtype=torch.float32, device="cpu"))
+        p.grad = torch.full((128,), 1.0e19, dtype=torch.float32, device="cpu")
+
+        with patch.dict(os.environ, {"DP_GRADIENT_CLIP_PRECISION": "float32"}):
+            norm = clip_grad_norm_([p], max_norm=2.0)
+
+        clipped_norm = torch.linalg.vector_norm(p.grad.double())
+        self.assertEqual(norm.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(norm))
+        self.assertAlmostEqual(clipped_norm.item(), 2.0, places=5)
+
+    def test_invalid_accumulation_precision_fails_closed(self) -> None:
+        with patch.dict(os.environ, {"DP_GRADIENT_CLIP_PRECISION": "half"}):
+            with self.assertRaisesRegex(ValueError, "DP_GRADIENT_CLIP_PRECISION"):
+                clip_grad_norm_([], max_norm=1.0)
+
     def test_clips_to_max_norm(self) -> None:
         p = torch.nn.Parameter(torch.zeros(1, device="cpu"))
         p.grad = torch.tensor([2.0], device="cpu")

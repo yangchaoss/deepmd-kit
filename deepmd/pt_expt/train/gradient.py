@@ -19,6 +19,7 @@ from __future__ import (
     annotations,
 )
 
+import os
 from typing import (
     TYPE_CHECKING,
 )
@@ -36,6 +37,22 @@ __all__ = [
     "clip_grad_norm_",
     "raise_nonfinite_gradient_norm",
 ]
+
+
+_CLIP_PRECISION_DTYPES = {"float32": torch.float32, "float64": torch.float64}
+
+
+def _clip_accumulation_dtype() -> torch.dtype:
+    """Resolve the diagnostic accumulation dtype; default to native FP64."""
+    precision = os.environ.get("DP_GRADIENT_CLIP_PRECISION", "float64").lower()
+    try:
+        return _CLIP_PRECISION_DTYPES[precision]
+    except KeyError as err:
+        supported = ", ".join(_CLIP_PRECISION_DTYPES)
+        raise ValueError(
+            "DP_GRADIENT_CLIP_PRECISION must be one of "
+            f"{supported}, got {precision!r}"
+        ) from err
 
 
 def clip_grad_norm_(
@@ -58,8 +75,10 @@ def clip_grad_norm_(
         Maximum allowed global L2 norm of the gradients.
     stable : bool, optional
         Norm reduction strategy. ``True`` scales the gradients by their largest
-        magnitude before the float64 reduction, keeping the norm finite for an
-        arbitrarily large but finite gradient of any dtype. ``False`` uses the
+        magnitude before the accumulation-dtype reduction, keeping the norm
+        finite for an arbitrarily large but finite gradient of any dtype. The
+        diagnostic ``DP_GRADIENT_CLIP_PRECISION`` setting selects float32 or
+        float64 and defaults to the original float64 behavior. ``False`` uses the
         native reduction, which propagates ``DTensor`` sharding under FSDP2 but is
         not overflow-safe.
 
@@ -69,9 +88,10 @@ def clip_grad_norm_(
         The global gradient norm before clipping, or a CPU zero when no gradient
         is present.
     """
+    accumulation_dtype = _clip_accumulation_dtype()
     params = [p for p in parameters if p.grad is not None]
     if not params:
-        return torch.zeros((), dtype=torch.float64, device="cpu")
+        return torch.zeros((), dtype=accumulation_dtype, device="cpu")
     grads = [p.grad for p in params]
 
     # === Step 1. Global L2 norm ===
@@ -82,8 +102,8 @@ def clip_grad_norm_(
         scale = torch.stack(torch._foreach_norm(grads, float("inf"))).max()
         scale = torch.where(scale > 0, scale, scale.new_ones(()))
         scaled = torch._foreach_norm(torch._foreach_div(grads, scale), 2.0)
-        total_norm = scale.double() * torch.linalg.vector_norm(
-            torch.stack(scaled).double()
+        total_norm = scale.to(accumulation_dtype) * torch.linalg.vector_norm(
+            torch.stack([value.to(accumulation_dtype) for value in scaled])
         )
     else:
         total_norm = torch.nn.utils.get_total_norm(grads, error_if_nonfinite=False)
