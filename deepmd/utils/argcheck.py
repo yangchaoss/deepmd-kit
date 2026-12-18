@@ -6533,6 +6533,18 @@ def training_args(
         Argument("disp_freq", int, optional=True, default=1000, doc=doc_disp_freq),
         Argument("save_freq", int, optional=True, default=1000, doc=doc_save_freq),
         Argument(
+            "checkpoint_sampler",
+            bool,
+            optional=True,
+            default=False,
+            doc=(
+                supported_backends("pt_expt")
+                + "Save and restore the synchronous single-task NPY sampler "
+                "with optimizer checkpoints. Requires unchanged data "
+                "and sampling settings."
+            ),
+        ),
+        Argument(
             "save_dir",
             [str, None],
             optional=True,

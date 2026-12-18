@@ -1916,6 +1916,7 @@ class Trainer(AbstractTrainer):
         # Iteration config
         self.disp_file = training_params.get("disp_file", "lcurve.out")
         self.disp_freq = training_params.get("disp_freq", 1000)
+        sampler_state = None
         self.save_ckpt = training_params.get("save_ckpt", "model.ckpt")
         self.save_freq = training_params.get("save_freq", 1000)
         self.enable_ema = bool(training_params.get("enable_ema", False))
@@ -2211,6 +2212,8 @@ class Trainer(AbstractTrainer):
                     resume_model, map_location=DEVICE, weights_only=True
                 )
                 if "model" in state_dict:
+                    if self.restart_training:
+                        sampler_state = state_dict.get("sampler")
                     # Optimizer and EMA state describe the weights of the run
                     # they were saved by; a finetune starts a new run and keeps
                     # neither.
@@ -2549,6 +2552,13 @@ class Trainer(AbstractTrainer):
             validating_params=validating_params,
             validation_data=self.validation_data if not self.multi_task else None,
         )
+        self.sampler_checkpoint = None
+        if training_params.get("checkpoint_sampler", False):
+            from deepmd.pt_expt.train.sampler_checkpoint import SamplerCheckpoint
+
+            self.sampler_checkpoint = SamplerCheckpoint.for_trainer(
+                self, training_params, sampler_state
+            )
 
         if is_node_main_process(self.rank):
             log_parameter_counts(
@@ -3257,6 +3267,9 @@ class Trainer(AbstractTrainer):
         if self.rank != 0:
             return
         state: dict[str, Any] = {"model": model_state}
+        sampler = getattr(self, "sampler_checkpoint", None)
+        if sampler is not None and optim_state is not None:
+            state["sampler"] = sampler.snapshot(step)
         if optim_state is not None:
             state["optimizer"] = optim_state
         if include_ema_state and self.model_ema is not None:
