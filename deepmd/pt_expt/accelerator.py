@@ -4,18 +4,17 @@
 from __future__ import annotations
 
 import logging
-import re
 from typing import TYPE_CHECKING, Any
 from threading import RLock
 
 from deepmd.utils.entry_point import group_entry_points
+from deepmd.utils.training_accel import is_engine_name, is_policy
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 API_VERSION = 1
 ENTRY_POINT_GROUP = "deepmd.pt_expt.training_engine"
-_ENGINE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 _LOG = logging.getLogger(__name__)
 _LOCK = RLock()
 _FACTORIES: dict[str, Callable[[], Any]] = {}
@@ -27,7 +26,7 @@ class EngineUnavailableError(RuntimeError):
 
 
 def _policy(value: str) -> str:
-    if value not in ("off", "auto", "required"):
+    if not is_policy(value):
         raise ValueError(f"Unknown training.acceleration.policy: {value!r}")
     return value
 
@@ -36,7 +35,7 @@ def register_engine(
     name: str, factory: Callable[[], Any], *, api_version: int = API_VERSION
 ) -> None:
     """Register an engine factory without importing its device runtime."""
-    if not isinstance(name, str) or not _ENGINE_NAME.fullmatch(name):
+    if not is_engine_name(name):
         raise ValueError("Engine names must be lowercase entry-point names")
     if type(api_version) is not int or api_version != API_VERSION:
         raise ValueError(f"Unsupported training engine API version {api_version}")
@@ -93,7 +92,7 @@ def resolve_engine(name: str | None, policy: str) -> Any | None:
             raise ValueError("training.acceleration.engine is required")
         warn_native_fallback("", "missing_engine", task="startup", rank=0)
         return None
-    if not isinstance(name, str) or not _ENGINE_NAME.fullmatch(name):
+    if not is_engine_name(name):
         raise ValueError("training.acceleration.engine must be an entry-point name")
 
     with _LOCK:

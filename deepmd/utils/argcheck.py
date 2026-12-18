@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
 import logging
-import re
 import warnings
 from collections.abc import (
     Callable,
@@ -46,13 +45,16 @@ from deepmd.utils.eval_metrics import (
 from deepmd.utils.plugin import (
     Plugin,
 )
+from deepmd.utils.training_accel import (
+    is_engine_name,
+    is_policy,
+)
 
 log = logging.getLogger(__name__)
 
 
 ACTIVATION_FN_DICT = dict.fromkeys(VALID_ACTIVATION)
 PRECISION_DICT = dict.fromkeys(VALID_PRECISION)
-_TRAINING_ENGINE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 
 
 def training_acceleration_check(data: dict[str, Any] | None) -> bool:
@@ -61,11 +63,9 @@ def training_acceleration_check(data: dict[str, Any] | None) -> bool:
         return True
     policy = data.get("policy", "off")
     engine = data.get("engine")
-    if policy not in {"off", "auto", "required"}:
+    if not is_policy(policy):
         raise ValueError("training.acceleration.policy must be off, auto, or required")
-    if engine is not None and (
-        not isinstance(engine, str) or not _TRAINING_ENGINE_NAME.fullmatch(engine)
-    ):
+    if engine is not None and not is_engine_name(engine):
         raise ValueError(
             "training.acceleration.engine must be a lowercase entry-point name"
         )
