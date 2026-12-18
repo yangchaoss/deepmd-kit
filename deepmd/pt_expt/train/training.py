@@ -1909,6 +1909,25 @@ class Trainer(AbstractTrainer):
         self.is_distributed = dist.is_available() and dist.is_initialized()
         self.rank = dist.get_rank() if self.is_distributed else 0
         self.world_size = dist.get_world_size() if self.is_distributed else 1
+        acceleration = training_params.get("acceleration", {}) or {}
+        self.acceleration_policy = acceleration.get("policy", "off")
+        self.acceleration_engine_name = acceleration.get("engine")
+        self.training_batch_size_by_task = {
+            model_key: (
+                training_params.get("data_dict", {})
+                .get(model_key, {})
+                .get("training_data", {})
+                .get("batch_size", "auto")
+                if "model_dict" in model_params
+                else training_params.get("training_data", {}).get("batch_size", "auto")
+            )
+            for model_key in self.model_keys
+        }
+        from deepmd.pt_expt.accelerator import resolve_engine
+
+        self.training_engine = resolve_engine(
+            acceleration.get("engine"), self.acceleration_policy
+        )
         self.sharding = ShardingPolicy.from_training_params(
             training_params, is_distributed=self.is_distributed
         )
@@ -3511,17 +3530,83 @@ class Trainer(AbstractTrainer):
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
         """Run one pt_expt optimizer step."""
         task_key = task.key
-        self.optimizer.zero_grad(set_to_none=True)
-        input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
+        engine_result = None
+        if self.training_engine is None:
+            # Keep the default/off path in its established operation order.
+            self.optimizer.zero_grad(set_to_none=True)
+            input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
+        else:
+            # Support checks see the exact sampled batch but run before any
+            # optimizer or model state is changed. Native fallback then reuses
+            # this batch without advancing the sampler a second time.
+            input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
+            batch_size = self.training_batch_size_by_task[task_key]
+            coord = input_dict.get("coord")
+            natoms = input_dict.get("natoms")
+            if coord is not None and coord.ndim >= 3:
+                frame_count = int(coord.shape[0])
+            elif natoms is not None and natoms.ndim >= 2:
+                frame_count = int(natoms.shape[0])
+            else:
+                frame_count = 1
+            parameters = {
+                name: parameter
+                for name, parameter in self.wrapper.named_parameters()
+                if parameter.requires_grad
+            }
+            from deepmd.pt_expt.engine_spi import (
+                TrainingEngineRequest,
+                validate_and_assign_gradients,
+                validate_engine_result,
+            )
+
+            request = TrainingEngineRequest(
+                task_key=task_key,
+                step=step,
+                wrapper=self.wrapper,
+                inputs=input_dict,
+                labels=label_dict,
+                batch_size=batch_size,
+                frame_count=frame_count,
+                learning_rate=float(self.scheduler.get_last_lr()[0]),
+                optimizer_name=self.opt_type,
+                parameters=parameters,
+            )
+            supported = self.training_engine.supports(request)
+            if not isinstance(supported, bool):
+                raise TypeError("Training engine supports() must return bool")
+            if not supported:
+                if self.acceleration_policy == "required":
+                    raise RuntimeError(
+                        f"Required training engine does not support task {task_key!r}"
+                    )
+                from deepmd.pt_expt.accelerator import warn_native_fallback
+
+                warn_native_fallback(
+                    self.acceleration_engine_name or "",
+                    "request_unsupported",
+                    task=task_key,
+                    rank=self.rank,
+                )
+            self.optimizer.zero_grad(set_to_none=True)
+            if supported:
+                engine_result = validate_engine_result(
+                    self.training_engine.train_step(request)
+                )
+                validate_and_assign_gradients(parameters, engine_result.param_grads)
 
         cur_lr_sched = self.scheduler.get_last_lr()[0]
-        _model_pred, loss, more_loss = self.wrapper(
-            **input_dict,
-            cur_lr=cur_lr_sched,
-            label=label_dict,
-            task_key=task_key,
-        )
-        loss.backward()
+        if engine_result is None:
+            _model_pred, loss, more_loss = self.wrapper(
+                **input_dict,
+                cur_lr=cur_lr_sched,
+                label=label_dict,
+                task_key=task_key,
+            )
+            loss.backward()
+        else:
+            loss = engine_result.loss
+            more_loss = dict(engine_result.metrics)
 
         if self.gradient_max_norm > 0.0:
             self.nonfinite_grad_guard.update(

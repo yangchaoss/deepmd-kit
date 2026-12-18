@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import json
 import logging
+import re
 import warnings
 from collections.abc import (
     Callable,
@@ -51,6 +52,28 @@ log = logging.getLogger(__name__)
 
 ACTIVATION_FN_DICT = dict.fromkeys(VALID_ACTIVATION)
 PRECISION_DICT = dict.fromkeys(VALID_PRECISION)
+_TRAINING_ENGINE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
+
+
+def training_acceleration_check(data: dict[str, Any] | None) -> bool:
+    """Validate the opt-in provider selection for pt_expt training."""
+    if data is None:
+        return True
+    policy = data.get("policy", "off")
+    engine = data.get("engine")
+    if policy not in {"off", "auto", "required"}:
+        raise ValueError("training.acceleration.policy must be off, auto, or required")
+    if engine is not None and (
+        not isinstance(engine, str) or not _TRAINING_ENGINE_NAME.fullmatch(engine)
+    ):
+        raise ValueError(
+            "training.acceleration.engine must be a lowercase entry-point name"
+        )
+    if policy == "required" and engine is None:
+        raise ValueError(
+            "training.acceleration.engine is required when policy is 'required'"
+        )
+    return True
 
 
 @dataclass(frozen=True)
@@ -6506,6 +6529,38 @@ def training_args(
     )
 
     args += [
+        Argument(
+            "acceleration",
+            dict,
+            [
+                Argument(
+                    "engine",
+                    [str, None],
+                    optional=True,
+                    default=None,
+                    doc="Installed training-engine entry-point name.",
+                ),
+                Argument(
+                    "policy",
+                    str,
+                    optional=True,
+                    default="off",
+                    extra_check=lambda x: x in {"off", "auto", "required"},
+                    extra_check_errmsg="must be 'off', 'auto', or 'required'",
+                    doc=(
+                        "Provider selection policy. 'off' keeps the native training "
+                        "path and performs no provider discovery; 'auto' uses a "
+                        "provider when available and otherwise falls back to native; "
+                        "'required' fails before the first training step if unavailable."
+                    ),
+                ),
+            ],
+            optional=True,
+            default={},
+            extra_check=training_acceleration_check,
+            doc=supported_backends("pt_expt")
+            + "Opt-in whole-engine training acceleration. The default is off.",
+        ),
         mixed_precision_data,
         Argument(
             "numb_steps",
