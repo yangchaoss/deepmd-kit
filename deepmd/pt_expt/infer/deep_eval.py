@@ -2089,6 +2089,29 @@ class DeepEval(DeepEvalBackend):
                 )
         return tuple(results)
 
+    def _run_eval_graph_lower(
+        self, lower: Callable, inputs: tuple[Any, ...]
+    ) -> Any:
+        """Run one inference graph lower, optionally through a replay provider."""
+        import os
+
+        policy = os.environ.get("DP_PT_EXPT_EVAL_GRAPH_REPLAY", "off")
+        if policy == "off":
+            return lower(*inputs)
+        from deepmd.pt_expt.infer.graph_replay import (
+            run_graph_eval,
+        )
+        from deepmd.pt_expt.utils.env import (
+            DEVICE,
+        )
+
+        return run_graph_eval(
+            lower,
+            inputs,
+            policy=policy,
+            device_type=DEVICE.type,
+        )
+
     def _eval_model_graph_spin(
         self,
         coords: np.ndarray,
@@ -2110,10 +2133,8 @@ class DeepEval(DeepEvalBackend):
         model_inputs, nframes, natoms = self._prepare_graph_inputs(
             coords, cells, atom_types, fparam, aparam, charge_spin, spins=spins
         )
-        if self._is_pt2:
-            model_ret = self._pt2_runner(*model_inputs)
-        else:
-            model_ret = self.exported_module(*model_inputs)
+        lower = self._pt2_runner if self._is_pt2 else self.exported_module
+        model_ret = self._run_eval_graph_lower(lower, model_inputs)
 
         results = []
         for odef in request_defs:
@@ -2150,10 +2171,8 @@ class DeepEval(DeepEvalBackend):
         model_inputs, nframes, natoms = self._prepare_graph_inputs(
             coords, cells, atom_types, fparam, aparam, charge_spin
         )
-        if self._is_pt2:
-            model_ret = self._pt2_runner(*model_inputs)
-        else:
-            model_ret = self.exported_module(*model_inputs)
+        lower = self._pt2_runner if self._is_pt2 else self.exported_module
+        model_ret = self._run_eval_graph_lower(lower, model_inputs)
 
         results = []
         for odef in request_defs:
