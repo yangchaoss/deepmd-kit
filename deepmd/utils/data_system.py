@@ -20,6 +20,9 @@ from deepmd.common import (
 from deepmd.env import (
     GLOBAL_NP_FLOAT_PRECISION,
 )
+from deepmd.utils.batch_size import (
+    ceil_div,
+)
 from deepmd.utils.data import (
     DataRequirementItem,
     DeepmdData,
@@ -681,14 +684,7 @@ class DeepmdDataSystem:
         )
 
     def _make_auto_bs(self, rule: int) -> list[int]:
-        bs = []
-        for ii in self.data_systems:
-            ni = ii.get_natoms()
-            bsi = rule // ni
-            if bsi * ni < rule:
-                bsi += 1
-            bs.append(bsi)
-        return bs
+        return [ceil_div(rule, ii.get_natoms()) for ii in self.data_systems]
 
     # ! added by Marián Rynik
     def _make_auto_ts(self, percent: float) -> list[int]:

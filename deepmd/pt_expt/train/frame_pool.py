@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from numbers import Integral
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
+from deepmd.utils.batch_size import ceil_div
+
 
 def _integer(value: Any, name: str, *, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
@@ -92,7 +94,7 @@ def auto1024_batch_size(natoms: int, budget: int = 1024) -> int:
     """Return the Stage 2 whole-frame batch size for one fixed-size system."""
     natoms = _integer(natoms, "natoms", minimum=1)
     budget = _integer(budget, "budget", minimum=1)
-    return max(1, (budget + natoms - 1) // natoms)
+    return max(1, ceil_div(budget, natoms))
 
 
 def assemble_batch(pool: FramePool, spec: BatchSpec) -> FrameBatch:
