@@ -115,8 +115,8 @@ def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
             xp.reshape(maskf, (-1, 1)),
             xp.float32,
         )
-        total = xp.sum(node_elem * node_mask)
-        total_dof = xp.sum(node_mask) * ncomp
+        total = xp.astype(xp.sum(node_elem * node_mask), xp.float32)
+        total_dof = xp.astype(xp.sum(node_mask) * ncomp, xp.float32)
         zero_dof = xp.astype(total_dof == 0, xp.float32)
         valid_dof = xp.astype(total_dof > 0, xp.float32)
         safe_dof = total_dof + zero_dof
