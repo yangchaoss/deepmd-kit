@@ -61,6 +61,7 @@ caller is a plain mean over the whole batch, which pools by construction, so
 both branches express the same convention.
 """
 
+import os
 from typing import (
     Any,
 )
@@ -103,6 +104,29 @@ def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
         A batch holding no real atom contributes a neutral ``0`` instead of
         ``0/0 = NaN``.
     """
+    precision = os.environ.get("DP_MASKED_LOSS_PRECISION", "input").lower()
+    if precision == "float32":
+        xp = array_api_compat.array_namespace(elem, maskf)
+        node_elem = xp.astype(
+            xp.reshape(elem, (-1, ncomp)),
+            xp.float32,
+        )
+        node_mask = xp.astype(
+            xp.reshape(maskf, (-1, 1)),
+            xp.float32,
+        )
+        total = xp.sum(node_elem * node_mask)
+        total_dof = xp.sum(node_mask) * ncomp
+        zero_dof = xp.astype(total_dof == 0, xp.float32)
+        valid_dof = xp.astype(total_dof > 0, xp.float32)
+        safe_dof = total_dof + zero_dof
+        return (total / safe_dof) * valid_dof
+    if precision != "input":
+        raise ValueError(
+            "DP_MASKED_LOSS_PRECISION must be 'input' or 'float32', "
+            f"got {precision!r}"
+        )
+
     xp = array_api_compat.array_namespace(elem, maskf)
     node_elem = xp.reshape(elem, (-1, ncomp))
     node_mask = xp.reshape(maskf, (-1, 1))
