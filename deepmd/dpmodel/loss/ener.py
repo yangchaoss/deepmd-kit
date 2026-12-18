@@ -15,6 +15,7 @@ from deepmd.dpmodel.loss.reduction import (
     masked_atom_mean,
     masked_pair_mean,
     per_frame_component_mean,
+    safe_denominator,
 )
 from deepmd.dpmodel.utils.neighbor_graph.graph import (
     frame_id_from_n_node,
@@ -66,8 +67,7 @@ def _safe_inverse_included_n_node(xp: Any, included_n_node: Array) -> Array:
     zero for empty frames and 1/N for nonempty frames without where.
     """
     count = xp.astype(included_n_node, xp.float32)
-    zero = xp.astype(count == 0, xp.float32)
-    safe_count = count + zero
+    safe_count = safe_denominator(count, xp)
     return (count / safe_count) / safe_count
 
 

@@ -73,6 +73,18 @@ from deepmd.dpmodel.array_api import (
 )
 
 
+def safe_denominator(denominator: Array, xp: Any) -> Array:
+    """Replace exact zeros of a nonnegative divisor with one, without a select.
+
+    Reduction helpers divide by counts that can legitimately be zero for an
+    all-padding frame. Adding one only at those zeros keeps the quotient finite
+    and differentiable; callers that must return zero there recover it by
+    zeroing their numerator, so no ternary ``where`` is needed.
+    """
+    zero = xp.astype(denominator == 0, denominator.dtype)
+    return denominator + zero
+
+
 def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
     """Idiom 1: mean of a per-atom contribution over the batch's real labels.
 
@@ -117,9 +129,8 @@ def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
         )
         total = xp.astype(xp.sum(node_elem * node_mask), xp.float32)
         total_dof = xp.astype(xp.sum(node_mask) * ncomp, xp.float32)
-        zero_dof = xp.astype(total_dof == 0, xp.float32)
         valid_dof = xp.astype(total_dof > 0, xp.float32)
-        safe_dof = total_dof + zero_dof
+        safe_dof = safe_denominator(total_dof, xp)
         return (total / safe_dof) * valid_dof
     if precision != "input":
         raise ValueError(
