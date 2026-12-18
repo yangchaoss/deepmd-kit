@@ -4,10 +4,12 @@ from pathlib import (
     Path,
 )
 
+import array_api_compat
 import numpy as np
 
 from deepmd.dpmodel.loss.ener import (
     EnergyLoss,
+    _safe_inverse_included_n_node,
 )
 from deepmd.utils.data import (
     DeepmdData,
@@ -65,6 +67,21 @@ class TestEnergyLossBase(unittest.TestCase):
 
 class TestEnergyLossBasic(TestEnergyLossBase):
     """Test basic energy loss (e, f, v, ae)."""
+
+    def test_safe_inverse_included_n_node_is_fp32_and_zero_safe(self) -> None:
+        """FP64 counts map to FP32 reciprocals without ternary selection."""
+        count = np.array([0.0, 1.0, 15.0, 1024.0, 1_000_000.0], dtype=np.float64)
+        xp = array_api_compat.array_namespace(count)
+        actual = _safe_inverse_included_n_node(xp, count)
+        expected = np.divide(
+            1.0,
+            count,
+            out=np.zeros_like(count),
+            where=count > 0,
+        )
+
+        self.assertEqual(actual.dtype, np.dtype(np.float32))
+        np.testing.assert_allclose(actual, expected, rtol=1e-7, atol=0.0)
 
     def test_inactive_terms_are_absent_from_the_data_contract(self) -> None:
         """The declared labels must match the terms evaluated by the loss."""

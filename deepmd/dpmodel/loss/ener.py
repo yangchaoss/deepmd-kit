@@ -57,6 +57,20 @@ def custom_huber_loss(predictions: Array, targets: Array, delta: float = 1.0) ->
     return _huber_from_residual(targets - predictions, delta)
 
 
+def _safe_inverse_included_n_node(xp: Any, included_n_node: Array) -> Array:
+    """Return reciprocal included-atom counts in FP32 without a ternary select.
+
+    Counts are nonnegative integer-valued sums of the atom mask. FP32 exactly
+    represents counts in the supported training range. Adding one only for
+    zero counts makes the denominator safe, while the two divisions preserve
+    zero for empty frames and 1/N for nonempty frames without where.
+    """
+    count = xp.astype(included_n_node, xp.float32)
+    zero = xp.astype(count == 0, xp.float32)
+    safe_count = count + zero
+    return (count / safe_count) / safe_count
+
+
 class EnergyLoss(Loss):
     r"""Construct a layer to compute loss on energy, force and virial.
 
@@ -324,17 +338,7 @@ class EnergyLoss(Loss):
             included_n_node = xp.reshape(xp.sum(maskf, axis=-1), (-1,))
             _nloc = maskf.shape[1]
         if included_n_node is not None:
-            has_included_node = included_n_node > 0
-            safe_included_n_node = xp.where(
-                has_included_node,
-                included_n_node,
-                xp.ones_like(included_n_node),
-            )
-            inv = xp.where(
-                has_included_node,
-                1.0 / safe_included_n_node,
-                xp.zeros_like(included_n_node),
-            )
+            inv = _safe_inverse_included_n_node(xp, included_n_node)
         if maskf is not None:
             _node_shape = maskf.shape
         if inv is not None:
