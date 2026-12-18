@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib import metadata
 from typing import Any, Protocol, Sequence
 
@@ -96,7 +97,8 @@ def _call_spec(inputs: tuple[Any, ...], device_type: str) -> GraphCallSpec:
     return GraphCallSpec(device_type, inputs, tensor_inputs, frame_count)
 
 
-def _load_provider(device_type: str) -> EvaluationGraphReplayProvider | None:
+@lru_cache(maxsize=None)
+def _find_provider_factory(device_type: str) -> Any | None:
     entries = metadata.entry_points()
     if hasattr(entries, "select"):
         candidates = tuple(entries.select(group=ENTRY_POINT_GROUP))
@@ -111,7 +113,13 @@ def _load_provider(device_type: str) -> EvaluationGraphReplayProvider | None:
         )
     if not matches:
         return None
-    factory = matches[0].load()
+    return matches[0].load()
+
+
+def _load_provider(device_type: str) -> EvaluationGraphReplayProvider | None:
+    factory = _find_provider_factory(device_type)
+    if factory is None:
+        return None
     provider = factory(device_type)
     if not callable(getattr(provider, "preflight", None)) or not callable(
         getattr(provider, "replay", None)

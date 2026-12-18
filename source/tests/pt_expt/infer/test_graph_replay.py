@@ -39,6 +39,26 @@ class _Provider:
         return ("replayed", spec.frame_count)
 
 
+def test_provider_discovery_is_cached_per_device_type(monkeypatch):
+    from deepmd.pt_expt.infer import graph_replay
+
+    calls = []
+
+    class _Entries:
+        def select(self, group):
+            calls.append(group)
+            return ()
+
+    monkeypatch.setattr(graph_replay.metadata, "entry_points", lambda: _Entries())
+    graph_replay._find_provider_factory.cache_clear()
+    try:
+        assert graph_replay._find_provider_factory("musa") is None
+        assert graph_replay._find_provider_factory("musa") is None
+        assert calls == [graph_replay.ENTRY_POINT_GROUP]
+    finally:
+        graph_replay._find_provider_factory.cache_clear()
+
+
 def test_off_uses_native_lower_without_provider_lookup(monkeypatch):
     monkeypatch.setattr(
         "deepmd.pt_expt.infer.graph_replay._load_provider",
