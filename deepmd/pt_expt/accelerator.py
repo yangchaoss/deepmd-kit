@@ -8,6 +8,8 @@ import re
 from typing import TYPE_CHECKING, Any
 from threading import RLock
 
+from deepmd.utils.entry_point import group_entry_points
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -65,11 +67,7 @@ def warn_native_fallback(name: str, reason: str, *, task: str, rank: int) -> Non
 def _entry_point_factory(name: str) -> Callable[[], Any] | None:
     from importlib.metadata import entry_points
 
-    discovered = entry_points()
-    if hasattr(discovered, "select"):
-        entries = discovered.select(group=ENTRY_POINT_GROUP)
-    else:  # Python versions where entry_points() returns a mapping.
-        entries = discovered.get(ENTRY_POINT_GROUP, ())
+    entries = group_entry_points(entry_points(), ENTRY_POINT_GROUP)
     matches = [entry for entry in entries if entry.name == name]
     if len(matches) > 1:
         raise ImportError(f"Multiple training engines are registered as {name!r}")

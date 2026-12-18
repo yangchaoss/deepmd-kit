@@ -9,6 +9,8 @@ from functools import lru_cache
 from importlib import metadata
 from typing import Any, Protocol, Sequence
 
+from deepmd.utils.entry_point import group_entry_points
+
 log = logging.getLogger(__name__)
 ENTRY_POINT_GROUP = "deepmd.pt_expt.eval_graph_replay"
 
@@ -99,11 +101,7 @@ def _call_spec(inputs: tuple[Any, ...], device_type: str) -> GraphCallSpec:
 
 @lru_cache(maxsize=None)
 def _find_provider_factory(device_type: str) -> Any | None:
-    entries = metadata.entry_points()
-    if hasattr(entries, "select"):
-        candidates = tuple(entries.select(group=ENTRY_POINT_GROUP))
-    else:  # pragma: no cover - compatibility with older importlib.metadata
-        candidates = tuple(entries.get(ENTRY_POINT_GROUP, ()))
+    candidates = group_entry_points(metadata.entry_points(), ENTRY_POINT_GROUP)
     matches = [entry for entry in candidates if entry.name == device_type]
     if not matches:
         matches = [entry for entry in candidates if entry.name == "default"]
