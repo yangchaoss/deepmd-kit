@@ -9,6 +9,7 @@ import numpy as np
 
 from deepmd.dpmodel.loss.ener import (
     EnergyLoss,
+    _loss_metric_sqrt,
     _safe_inverse_included_n_node,
 )
 from deepmd.utils.data import (
@@ -82,6 +83,15 @@ class TestEnergyLossBasic(TestEnergyLossBase):
 
         self.assertEqual(actual.dtype, np.dtype(np.float32))
         np.testing.assert_allclose(actual, expected, rtol=1e-7, atol=0.0)
+
+    def test_rmse_metric_sqrt_uses_fp32(self) -> None:
+        """Reporting-only RMSE conversion preserves FP32 model precision."""
+        value = np.array([0.0, 0.25, 2.0], dtype=np.float64)
+        xp = array_api_compat.array_namespace(value)
+        actual = _loss_metric_sqrt(xp, value)
+
+        self.assertEqual(actual.dtype, np.dtype(np.float32))
+        np.testing.assert_allclose(actual, np.sqrt(value), rtol=1e-7, atol=0.0)
 
     def test_inactive_terms_are_absent_from_the_data_contract(self) -> None:
         """The declared labels must match the terms evaluated by the loss."""

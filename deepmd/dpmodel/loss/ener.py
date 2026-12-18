@@ -71,6 +71,11 @@ def _safe_inverse_included_n_node(xp: Any, included_n_node: Array) -> Array:
     return (count / safe_count) / safe_count
 
 
+def _loss_metric_sqrt(xp: Any, value: Array) -> Array:
+    """Compute reporting-only RMSE values in the model's FP32 precision."""
+    return xp.sqrt(xp.astype(value, xp.float32))
+
+
 class EnergyLoss(Loss):
     r"""Construct a layer to compute loss on energy, force and virial.
 
@@ -435,7 +440,8 @@ class EnergyLoss(Loss):
                         )
                         loss += pref_e * l_huber_loss
                     more_loss["rmse_e"] = self.display_if_exist(
-                        xp.sqrt(xp.mean(per_frame * inv**2)), find_energy
+                        _loss_metric_sqrt(xp, xp.mean(per_frame * inv**2)),
+                        find_energy,
                     )
                 else:
                     if not self.use_huber:
@@ -448,7 +454,8 @@ class EnergyLoss(Loss):
                         )
                         loss += pref_e * l_huber_loss
                     more_loss["rmse_e"] = self.display_if_exist(
-                        xp.sqrt(l2_ener_loss) * atom_norm_ener, find_energy
+                        _loss_metric_sqrt(xp, l2_ener_loss) * atom_norm_ener,
+                        find_energy,
                     )
             elif self.loss_func == "mae":
                 l1_ener_loss = xp.mean(xp.abs(energy - energy_hat))
@@ -528,7 +535,7 @@ class EnergyLoss(Loss):
                         )
                         loss += pref_f * l_huber_masked
                     more_loss["rmse_f"] = self.display_if_exist(
-                        xp.sqrt(l2_force_masked), find_force
+                        _loss_metric_sqrt(xp, l2_force_masked), find_force
                     )
                 else:
                     if not self.use_huber:
@@ -550,7 +557,7 @@ class EnergyLoss(Loss):
                             )
                         loss += pref_f * l_huber_loss
                     more_loss["rmse_f"] = self.display_if_exist(
-                        xp.sqrt(l2_force_loss), find_force
+                        _loss_metric_sqrt(xp, l2_force_loss), find_force
                     )
             elif self.loss_func == "mae":
                 if maskf is not None:
@@ -619,7 +626,8 @@ class EnergyLoss(Loss):
                         )
                         loss += pref_v * l_huber_v
                     more_loss["rmse_v"] = self.display_if_exist(
-                        xp.sqrt(xp.mean(per_frame_v * inv**2)), find_virial
+                        _loss_metric_sqrt(xp, xp.mean(per_frame_v * inv**2)),
+                        find_virial,
                     )
                 else:
                     if not self.use_huber:
@@ -632,7 +640,8 @@ class EnergyLoss(Loss):
                         )
                         loss += pref_v * l_huber_loss
                     more_loss["rmse_v"] = self.display_if_exist(
-                        xp.sqrt(l2_virial_loss) * atom_norm, find_virial
+                        _loss_metric_sqrt(xp, l2_virial_loss) * atom_norm,
+                        find_virial,
                     )
             elif self.loss_func == "mae":
                 l1_virial_loss = xp.mean(xp.abs(virial_hat_reshape - virial_reshape))
@@ -699,7 +708,7 @@ class EnergyLoss(Loss):
                         )
                         loss += pref_ae * l_huber_ae_masked
                     more_loss["rmse_ae"] = self.display_if_exist(
-                        xp.sqrt(l2_ae_masked), find_atom_ener
+                        _loss_metric_sqrt(xp, l2_ae_masked), find_atom_ener
                     )
                 else:
                     if not self.use_huber:
@@ -712,7 +721,7 @@ class EnergyLoss(Loss):
                         )
                         loss += pref_ae * l_huber_loss
                     more_loss["rmse_ae"] = self.display_if_exist(
-                        xp.sqrt(l2_atom_ener_loss), find_atom_ener
+                        _loss_metric_sqrt(xp, l2_atom_ener_loss), find_atom_ener
                     )
             elif self.loss_func == "mae":
                 l1_atom_ener_loss = xp.mean(
@@ -753,12 +762,12 @@ class EnergyLoss(Loss):
                     )
                     loss += pref_pf * l2_pf_masked
                     more_loss["rmse_pf"] = self.display_if_exist(
-                        xp.sqrt(l2_pf_masked), effective_find_pf
+                        _loss_metric_sqrt(xp, l2_pf_masked), effective_find_pf
                     )
                 else:
                     loss += pref_pf * l2_pref_force_loss
                     more_loss["rmse_pf"] = self.display_if_exist(
-                        xp.sqrt(l2_pref_force_loss), effective_find_pf
+                        _loss_metric_sqrt(xp, l2_pref_force_loss), effective_find_pf
                     )
             elif self.loss_func == "mae":
                 l1_pref_force_loss = xp.mean(
@@ -832,7 +841,7 @@ class EnergyLoss(Loss):
             l2_gen_force_loss = xp.mean(xp.square(diff_gen_force))
             loss += pref_gf * l2_gen_force_loss
             more_loss["rmse_gf"] = self.display_if_exist(
-                xp.sqrt(l2_gen_force_loss), effective_find_gf
+                _loss_metric_sqrt(xp, l2_gen_force_loss), effective_find_gf
             )
         hessian = model_dict.get("hessian", model_dict.get("energy_derv_r_derv_r"))
         if self.has_h and hessian is not None and "hessian" in label_dict:
@@ -870,13 +879,13 @@ class EnergyLoss(Loss):
                     f"Loss type {self.loss_func} is not implemented for hessian loss."
                 )
             more_loss["rmse_h"] = self.display_if_exist(
-                xp.sqrt(l2_hessian_loss), find_hessian
+                _loss_metric_sqrt(xp, l2_hessian_loss), find_hessian
             )
             if mae:
                 more_loss["mae_h"] = self.display_if_exist(mae_h, find_hessian)
 
         self.l2_l = loss
-        more_loss["rmse"] = xp.sqrt(loss)
+        more_loss["rmse"] = _loss_metric_sqrt(xp, loss)
         self.l2_more = more_loss
         return loss, more_loss
 
