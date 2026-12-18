@@ -2181,11 +2181,16 @@ class DescrptDPA4C(NativeOP, BaseDescriptor):
         Returns
         -------
         str
-            ``"float32"`` for compressed float32 inference, otherwise
-            ``"float64"``.
+            ``"float32"`` when the descriptor and graph interface both accept
+            single-precision edge vectors, otherwise ``"float64"``.
         """
         precision = np.dtype(PRECISION_DICT[self.precision]).name
-        return "float32" if self.compress and precision == "float32" else "float64"
+        # call_graph restores the input dtype before the fitting network.
+        # With a low-precision interface its cast only accepts float32 inputs.
+        low_interface = np.dtype(PRECISION_DICT["default"]).name == "float32"
+        if precision == "float32" and (self.compress or low_interface):
+            return "float32"
+        return "float64"
 
     def reinit_exclude(
         self,
