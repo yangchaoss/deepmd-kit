@@ -357,7 +357,7 @@ class TestPtExptLoadPt(unittest.TestCase):
             output_def,
             nlist_backend="native",
         )
-        with self.assertRaisesRegex(ValueError, "only applies to graph-routed"):
+        with self.assertRaisesRegex(ValueError, "only applies to graph or edge-vector"):
             PtExptDeepEval(
                 self.pt_path,
                 output_def,
@@ -422,6 +422,38 @@ class TestPtExptLoadPt(unittest.TestCase):
 class TestNeighborGraphMethodResolution(unittest.TestCase):
     """Auto graph-builder selection must cover each host policy explicitly."""
 
+    def test_auto_nlist_strategy_uses_frame_count(self) -> None:
+        from deepmd.pt_expt.utils import (
+            auto_neighbor_list,
+        )
+
+        cases = (
+            ("cuda", 1, True, True, "vesin"),
+            ("cuda", 4, True, True, "nv"),
+            ("cuda", 1, True, False, "nv"),
+            ("cuda", 4, False, True, "vesin"),
+            ("cpu", 1, True, True, "vesin"),
+        )
+        for device, nf, nv_available, vesin_available, expected in cases:
+            with self.subTest(device=device, nf=nf, expected=expected):
+                builder = auto_neighbor_list.AutoNeighborList(skin=1.0)
+                coord = mock.Mock(device=torch.device(device))
+                atype = np.zeros((nf, 2), dtype=np.int64)
+                with (
+                    mock.patch.object(
+                        auto_neighbor_list, "is_nv_available", return_value=nv_available
+                    ),
+                    mock.patch.object(
+                        auto_neighbor_list,
+                        "is_vesin_torch_available",
+                        return_value=vesin_available,
+                    ),
+                    mock.patch.object(builder._vesin, "build", return_value="vesin"),
+                    mock.patch.object(builder._nv, "build", return_value="nv"),
+                ):
+                    actual = builder.build(coord, atype, None, 3.0, [4])
+                self.assertEqual(actual, expected)
+
     def test_explicit_resolution(self) -> None:
         """Every implemented graph builder is accepted without rewriting."""
         for method in ("dense", "ase", "cell", "vesin", "nv"):
@@ -450,7 +482,8 @@ class TestNeighborGraphMethodResolution(unittest.TestCase):
             ("cpu", False, False, True, 1, "vesin", False),
             ("cpu", False, False, True, 4, "dense", False),
             ("cpu", False, False, False, 1, "dense", False),
-            ("cuda", True, True, True, 1, "nv", False),
+            ("cuda", True, True, True, 1, "vesin", False),
+            ("cuda", True, True, False, 1, "nv", False),
             ("cuda", True, True, True, 4, "nv", False),
             ("cuda", False, True, True, 1, "vesin", False),
             ("cuda", False, True, True, 4, "dense", True),
@@ -634,6 +667,44 @@ class TestPtExptLoadPtGraphDPA1(unittest.TestCase):
                         rtol=1e-10,
                         atol=1e-10,
                         err_msg=name,
+                    )
+
+    def test_dense_introspection_survives_graph_checkpoint(self) -> None:
+        """Graph evaluation must not discard capacities used by introspection."""
+        coords = np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+        atom_types = np.array([0, 1], dtype=np.int32)
+        coord_t = torch.tensor(coords, dtype=torch.float64, device=DEVICE)
+        atype_t = torch.tensor(atom_types[None], dtype=torch.int64, device=DEVICE)
+        # Construct the two-atom dense list independently of the checkpoint
+        # loader: each center has one neighbor and the remaining slots pad.
+        nlist = torch.full(
+            (1, 2, sum(self.model.get_sel())), -1, dtype=torch.int64, device=DEVICE
+        )
+        nlist[0, :, 0] = torch.tensor([1, 0], device=DEVICE)
+        mapping = torch.arange(2, device=DEVICE).reshape(1, 2)
+        atomic_model = self.model.get_dp_atomic_model()
+        with torch.no_grad():
+            descriptor, rot_mat, g2, h2, _ = atomic_model.descriptor(
+                coord_t, atype_t, nlist, mapping=mapping
+            )
+            fitting = atomic_model.fitting_net
+            fitting.set_return_middle_output(True)
+            try:
+                middle = fitting(descriptor, atype_t, gr=rot_mat, g2=g2, h2=h2)[
+                    "middle_output"
+                ]
+            finally:
+                fitting.set_return_middle_output(False)
+
+        for layout, path in self.pt_paths.items():
+            with self.subTest(layout=layout):
+                dp = DeepPot(path, auto_batch_size=False)
+                for actual, expected in (
+                    (dp.eval_descriptor(coords, None, atom_types), descriptor),
+                    (dp.eval_fitting_last_layer(coords, None, atom_types), middle),
+                ):
+                    np.testing.assert_allclose(
+                        actual, expected.detach().cpu().numpy(), rtol=1e-10, atol=1e-10
                     )
 
     def test_nlist_controls_fail_without_changing_graph_semantics(self) -> None:

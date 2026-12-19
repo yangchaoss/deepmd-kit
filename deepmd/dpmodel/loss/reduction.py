@@ -61,6 +61,7 @@ caller is a plain mean over the whole batch, which pools by construction, so
 both branches express the same convention.
 """
 
+import os
 from typing import (
     Any,
 )
@@ -70,6 +71,18 @@ import array_api_compat
 from deepmd.dpmodel.array_api import (
     Array,
 )
+
+
+def safe_denominator(denominator: Array, xp: Any) -> Array:
+    """Replace exact zeros of a nonnegative divisor with one, without a select.
+
+    Reduction helpers divide by counts that can legitimately be zero for an
+    all-padding frame. Adding one only at those zeros keeps the quotient finite
+    and differentiable; callers that must return zero there recover it by
+    zeroing their numerator, so no ternary ``where`` is needed.
+    """
+    zero = xp.astype(denominator == 0, denominator.dtype)
+    return denominator + zero
 
 
 def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
@@ -103,6 +116,28 @@ def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
         A batch holding no real atom contributes a neutral ``0`` instead of
         ``0/0 = NaN``.
     """
+    precision = os.environ.get("DP_MASKED_LOSS_PRECISION", "input").lower()
+    if precision == "float32":
+        xp = array_api_compat.array_namespace(elem, maskf)
+        node_elem = xp.astype(
+            xp.reshape(elem, (-1, ncomp)),
+            xp.float32,
+        )
+        node_mask = xp.astype(
+            xp.reshape(maskf, (-1, 1)),
+            xp.float32,
+        )
+        total = xp.astype(xp.sum(node_elem * node_mask), xp.float32)
+        total_dof = xp.astype(xp.sum(node_mask) * ncomp, xp.float32)
+        valid_dof = xp.astype(total_dof > 0, xp.float32)
+        safe_dof = safe_denominator(total_dof, xp)
+        return (total / safe_dof) * valid_dof
+    if precision != "input":
+        raise ValueError(
+            "DP_MASKED_LOSS_PRECISION must be 'input' or 'float32', "
+            f"got {precision!r}"
+        )
+
     xp = array_api_compat.array_namespace(elem, maskf)
     node_elem = xp.reshape(elem, (-1, ncomp))
     node_mask = xp.reshape(maskf, (-1, 1))

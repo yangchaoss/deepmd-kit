@@ -22,6 +22,16 @@ from deepmd.utils.errors import (
 log = logging.getLogger(__name__)
 
 
+def ceil_div(numerator: int, denominator: int) -> int:
+    """Integer ceiling of ``numerator / denominator`` for positive integers.
+
+    This is the round-up rule behind auto batch sizing: the fewest whole items
+    whose combined size reaches the budget. Kept here so the data-system and
+    frame-pool planners share one definition.
+    """
+    return -(-numerator // denominator)
+
+
 class RetrySignal(Exception):
     """Signal to retry execution after OOM error."""
 

@@ -72,6 +72,10 @@ from deepmd.dpmodel.utils.dist_check import (
 from deepmd.dpmodel.utils.learning_rate import (
     make_learning_rate_schedule,
 )
+from deepmd.dpmodel.utils.neighbor_graph import (
+    flatten_topologies,
+    unflatten_topologies,
+)
 from deepmd.dpmodel.utils.training_utils import (
     compute_total_numb_batch,
 )
@@ -101,6 +105,13 @@ from deepmd.pt.utils.compile_compat import (
     strip_saved_tensor_detach as _strip_saved_tensor_detach,
 )
 from deepmd.pt.utils.compile_compat import trace_pad_dim as _trace_pad_dim
+from deepmd.pt.utils.finetune import (
+    _learned_part_path,
+    _move_learned_key,
+)
+from deepmd.pt.utils.spin_finetune import (
+    get_native_spin_finetune_state,
+)
 from deepmd.pt_expt.loss import (
     DOSLoss,
     EnergyLoss,
@@ -111,6 +122,9 @@ from deepmd.pt_expt.loss import (
 )
 from deepmd.pt_expt.model import (
     get_model,
+)
+from deepmd.pt_expt.model.edge_transform_output import (
+    releaf_topologies,
 )
 from deepmd.pt_expt.model.graph_lower import (
     model_uses_graph_lower,
@@ -297,6 +311,10 @@ def _get_model_structure_key(model: torch.nn.Module) -> tuple[int, ...]:
     atomic model and fitting. Shared weights do not make those branches
     interchangeable: tasks without a preset bias disable the reference,
     while a folded reference no longer appends isolated atoms to the graph.
+
+    A long-range module is part of the traced computation and of its input
+    schema, so its identity (that of its first parameter) closes the key;
+    tasks share a graph only when they share the module as well.
     """
     descriptor_id: int = 0
     try:
@@ -322,7 +340,17 @@ def _get_model_structure_key(model: torch.nn.Module) -> tuple[int, ...]:
             break
     except AttributeError:
         pass
-    return (int(model.has_spin()), descriptor_id, fitting_id, *vacuum_state)
+    long_range_id = 0
+    long_range = getattr(getattr(model, "atomic_model", None), "long_range", None)
+    if long_range is not None:
+        long_range_id = next((id(p) for p in long_range.parameters()), id(long_range))
+    return (
+        int(model.has_spin()),
+        descriptor_id,
+        fitting_id,
+        *vacuum_state,
+        long_range_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -765,6 +793,12 @@ def _trace_and_compile_graph(
     autograd leaf. Their compiled lower returns ``force_mag`` and ``mask_mag``
     through the same model-owned translation used by eager execution.
 
+    A model declaring topologies (``atomic_model.required_topologies()``)
+    receives the fields of each, laid out by :func:`flatten_topologies`, as
+    further inputs ahead of the task buffers; their dynamic axes, the pairs,
+    the wave numbers or the axes of the mesh, are symbols distinct from the
+    other three.
+
     Parameters
     ----------
     model
@@ -842,6 +876,7 @@ def _trace_and_compile_graph(
     # its graph builders omit the CSR metadata carried by deployment inputs.
     from deepmd.pt_expt.utils.serialization import (
         build_synthetic_graph_inputs,
+        build_synthetic_topologies,
         check_graph_trace_torch_version,
         count_synthetic_graph_edges,
     )
@@ -899,6 +934,22 @@ def _trace_and_compile_graph(
     # tensors, while forward_common_lower_graph takes it after them.
     s_spin = s_conditioning.pop(0) if spin is not None else None
     s_fparam, s_aparam, s_charge_spin = s_conditioning
+    # The dynamic axes of the topologies take sample lengths distinct from the
+    # other three and from the CSR offsets.
+    s_topologies = build_synthetic_topologies(
+        model,
+        trace_N,
+        _next_safe_prime(
+            e_max + 2, _forbidden | {trace_nf, trace_N, trace_N + 1, e_max}
+        ),
+        dtype=GLOBAL_PT_FLOAT_PRECISION,
+        device=_trace_device,
+        nframes=trace_nf,
+        forbidden=_forbidden | {e_max},
+    )
+    topology_names = tuple(s_topologies)
+    s_topology_vals = flatten_topologies(s_topologies)
+    n_topology_vals = len(s_topology_vals)
 
     def fn(
         atype: torch.Tensor,
@@ -915,8 +966,10 @@ def _trace_and_compile_graph(
         aparam: torch.Tensor | None,
         charge_spin: torch.Tensor | None,
         spin: torch.Tensor | None,
-        *task_buf_vals: torch.Tensor,
+        *extra_vals: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        topologies = unflatten_topologies(topology_names, extra_vals[:n_topology_vals])
+        task_buf_vals = extra_vals[n_topology_vals:]
         # Patch task-specific buffers with the proxy tensors so make_fx records
         # them as FX placeholders (mirrors the dense ``_trace_and_compile``).
         originals: dict[str, torch.Tensor | None] = {}
@@ -950,6 +1003,7 @@ def _trace_and_compile_graph(
                 aparam=aparam,
                 charge_spin=charge_spin,
                 spin=spin,
+                topologies=topologies,
             )
             if spin is None:
                 return _translate_energy_keys(
@@ -996,6 +1050,7 @@ def _trace_and_compile_graph(
         s_aparam,
         s_charge_spin,
         s_spin,
+        *s_topology_vals,
         *task_buf_vals_trace,
     )
 
@@ -1640,6 +1695,15 @@ class _CompiledModel(torch.nn.Module):
                 aparam = aparam[node_index]
             if spin is not None:
                 spin = spin[node_index]
+        # The topologies the atomic model declares are built here as well,
+        # outside the compiled region, on the node axis of the graph.
+        topologies = _model.atomic_model.build_topologies(
+            coord_3d if ragged else coord_3d.reshape(n_padded, 3)[node_index],
+            ng.n_node,
+            box_flat,
+            atype=atype_flat,
+            pair_excl=pair_excl,
+        )
 
         # Lazy compile of the GRAPH lower (cached per structure key and mode).
         compiled_lower = self._compiled_lower_by_mode.get(self.training)
@@ -1667,6 +1731,9 @@ class _CompiledModel(torch.nn.Module):
         edge_vec = ng.edge_vec.detach().requires_grad_(True)
         if spin is not None:
             spin = spin.detach().requires_grad_(True)
+        # The topologies enter as their fields, the geometry of every one a
+        # further leaf.
+        topology_vals = flatten_topologies(releaf_topologies(topologies))
 
         if self._task_buf_order:
             try:
@@ -1708,6 +1775,7 @@ class _CompiledModel(torch.nn.Module):
                 aparam,
                 charge_spin,
                 spin,
+                *topology_vals,
                 *task_buf_vals,
             )
         self._report_pending_compile()
@@ -1841,6 +1909,25 @@ class Trainer(AbstractTrainer):
         self.is_distributed = dist.is_available() and dist.is_initialized()
         self.rank = dist.get_rank() if self.is_distributed else 0
         self.world_size = dist.get_world_size() if self.is_distributed else 1
+        acceleration = training_params.get("acceleration", {}) or {}
+        self.acceleration_policy = acceleration.get("policy", "off")
+        self.acceleration_engine_name = acceleration.get("engine")
+        self.training_batch_size_by_task = {
+            model_key: (
+                training_params.get("data_dict", {})
+                .get(model_key, {})
+                .get("training_data", {})
+                .get("batch_size", "auto")
+                if "model_dict" in model_params
+                else training_params.get("training_data", {}).get("batch_size", "auto")
+            )
+            for model_key in self.model_keys
+        }
+        from deepmd.pt_expt.accelerator import resolve_engine
+
+        self.training_engine = resolve_engine(
+            acceleration.get("engine"), self.acceleration_policy
+        )
         self.sharding = ShardingPolicy.from_training_params(
             training_params, is_distributed=self.is_distributed
         )
@@ -1848,6 +1935,7 @@ class Trainer(AbstractTrainer):
         # Iteration config
         self.disp_file = training_params.get("disp_file", "lcurve.out")
         self.disp_freq = training_params.get("disp_freq", 1000)
+        sampler_state = None
         self.save_ckpt = training_params.get("save_ckpt", "model.ckpt")
         self.save_freq = training_params.get("save_freq", 1000)
         self.enable_ema = bool(training_params.get("enable_ema", False))
@@ -2143,6 +2231,8 @@ class Trainer(AbstractTrainer):
                     resume_model, map_location=DEVICE, weights_only=True
                 )
                 if "model" in state_dict:
+                    if self.restart_training:
+                        sampler_state = state_dict.get("sampler")
                     # Optimizer and EMA state describe the weights of the run
                     # they were saved by; a finetune starts a new run and keeps
                     # neither.
@@ -2243,34 +2333,40 @@ class Trainer(AbstractTrainer):
                 # Selective weight copy (per-branch key remapping)
                 pretrained_state = pretrained_wrapper.state_dict()
                 target_state = self._unwrapped.state_dict()
-                # A plain model and its zone-bridging composition hold the same
-                # learned descriptor and fitting net at different paths.
-                learned_paths = {
-                    model_key: (
-                        _learned_part_path(self._unwrapped.model[model_key]),
-                        _learned_part_path(
-                            pretrained_wrapper.model[
-                                finetune_links[model_key].get_model_branch()
-                            ]
-                        ),
-                    )
-                    for model_key in self.model_keys
-                }
-                new_state = {}
-                for key in target_state:
-                    if key == "_extra_state":
-                        new_state[key] = target_state[key]
+                new_state = target_state.copy()
+                # The atomic models, by module path, whose long-range module
+                # takes its initialization rather than pretrained weights.
+                fresh_long_range: dict[str, str] = {}
+                for model_key in self.model_keys:
+                    finetune_rule = finetune_links[model_key]
+                    source_key = finetune_rule.get_model_branch()
+                    model = self._unwrapped.model[model_key]
+                    source_model = pretrained_wrapper.model[source_key]
+                    prefix = f"model.{model_key}."
+                    if finetune_rule.convert_to_native_spin:
+                        log.info(
+                            "Initialize native-spin branch '%s' from spin-free branch '%s'.",
+                            model_key,
+                            source_key,
+                        )
+                        converted = get_native_spin_finetune_state(
+                            model,
+                            source_model,
+                            random_fitting=finetune_rule.get_random_fitting(),
+                        )
+                        new_state.update(
+                            {prefix + key: value for key, value in converted.items()}
+                        )
                         continue
-                    # Find which model_key this key belongs to
-                    matched = False
-                    for model_key in self.model_keys:
-                        if f".{model_key}." not in key:
+
+                    # Plain and bridged models store their learned part at
+                    # different paths; the analytical part keeps target state.
+                    path = _learned_part_path(model)
+                    source_path = _learned_part_path(source_model)
+                    for key in target_state:
+                        if not key.startswith(prefix):
                             continue
-                        matched = True
-                        finetune_rule = finetune_links[model_key]
-                        _key_from = finetune_rule.get_model_branch()
-                        pretrained_key = key.replace(f".{model_key}.", f".{_key_from}.")
-                        path, source_path = learned_paths[model_key]
+                        pretrained_key = f"model.{source_key}." + key[len(prefix) :]
                         if (
                             pretrained_key not in pretrained_state
                             and path is not None
@@ -2283,16 +2379,34 @@ class Trainer(AbstractTrainer):
                             finetune_rule.get_random_fitting()
                             and ".descriptor." not in key
                         )
-                        if use_random:
-                            new_state[key] = target_state[key]
-                        elif pretrained_key in pretrained_state:
-                            new_state[key] = pretrained_state[pretrained_key]
+                        if use_random or pretrained_key not in pretrained_state:
+                            if ".long_range." in key:
+                                owner = key[: key.index(".long_range.")]
+                                fresh_long_range[owner] = model_key
                         else:
-                            new_state[key] = target_state[key]
-                        break
-                    if not matched:
-                        new_state[key] = target_state[key]
+                            new_state[key] = pretrained_state[pretrained_key]
                 self._unwrapped.load_state_dict(new_state)
+
+                # A long-range module added to the pretrained model takes the
+                # input statistics of the fine-tuning data, as in training from
+                # scratch, before the bias adjustment evaluates the model.
+                for owner, model_key in fresh_long_range.items():
+                    atomic_model = self._unwrapped.get_submodule(owner)
+
+                    def long_range_stat(
+                        _atomic_model: torch.nn.Module = atomic_model,
+                        _model_key: str = model_key,
+                    ) -> None:
+                        _atomic_model.compute_long_range_input_stat(
+                            self._sample_funcs[_model_key]
+                        )
+
+                    self._run_stat_on_chief(
+                        long_range_stat,
+                        operation=f"long-range statistics for task {model_key!r}",
+                    )
+                    if self.is_distributed:
+                        self._broadcast_model_stat(atomic_model.long_range)
 
                 # Per-branch bias adjustment (rank 0 only, then broadcast)
                 for model_key in self.model_keys:
@@ -2457,6 +2571,13 @@ class Trainer(AbstractTrainer):
             validating_params=validating_params,
             validation_data=self.validation_data if not self.multi_task else None,
         )
+        self.sampler_checkpoint = None
+        if training_params.get("checkpoint_sampler", False):
+            from deepmd.pt_expt.train.sampler_checkpoint import SamplerCheckpoint
+
+            self.sampler_checkpoint = SamplerCheckpoint.for_trainer(
+                self, training_params, sampler_state
+            )
 
         if is_node_main_process(self.rank):
             log_parameter_counts(
@@ -3165,6 +3286,9 @@ class Trainer(AbstractTrainer):
         if self.rank != 0:
             return
         state: dict[str, Any] = {"model": model_state}
+        sampler = getattr(self, "sampler_checkpoint", None)
+        if sampler is not None and optim_state is not None:
+            state["sampler"] = sampler.snapshot(step)
         if optim_state is not None:
             state["optimizer"] = optim_state
         if include_ema_state and self.model_ema is not None:
@@ -3406,17 +3530,83 @@ class Trainer(AbstractTrainer):
     def train_step(self, task: TrainingTask, step: int) -> TrainStepResult:
         """Run one pt_expt optimizer step."""
         task_key = task.key
-        self.optimizer.zero_grad(set_to_none=True)
-        input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
+        engine_result = None
+        if self.training_engine is None:
+            # Keep the default/off path in its established operation order.
+            self.optimizer.zero_grad(set_to_none=True)
+            input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
+        else:
+            # Support checks see the exact sampled batch but run before any
+            # optimizer or model state is changed. Native fallback then reuses
+            # this batch without advancing the sampler a second time.
+            input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
+            batch_size = self.training_batch_size_by_task[task_key]
+            coord = input_dict.get("coord")
+            natoms = input_dict.get("natoms")
+            if coord is not None and coord.ndim >= 3:
+                frame_count = int(coord.shape[0])
+            elif natoms is not None and natoms.ndim >= 2:
+                frame_count = int(natoms.shape[0])
+            else:
+                frame_count = 1
+            parameters = {
+                name: parameter
+                for name, parameter in self.wrapper.named_parameters()
+                if parameter.requires_grad
+            }
+            from deepmd.pt_expt.engine_spi import (
+                TrainingEngineRequest,
+                validate_and_assign_gradients,
+                validate_engine_result,
+            )
+
+            request = TrainingEngineRequest(
+                task_key=task_key,
+                step=step,
+                wrapper=self.wrapper,
+                inputs=input_dict,
+                labels=label_dict,
+                batch_size=batch_size,
+                frame_count=frame_count,
+                learning_rate=float(self.scheduler.get_last_lr()[0]),
+                optimizer_name=self.opt_type,
+                parameters=parameters,
+            )
+            supported = self.training_engine.supports(request)
+            if not isinstance(supported, bool):
+                raise TypeError("Training engine supports() must return bool")
+            if not supported:
+                if self.acceleration_policy == "required":
+                    raise RuntimeError(
+                        f"Required training engine does not support task {task_key!r}"
+                    )
+                from deepmd.pt_expt.accelerator import warn_native_fallback
+
+                warn_native_fallback(
+                    self.acceleration_engine_name or "",
+                    "request_unsupported",
+                    task=task_key,
+                    rank=self.rank,
+                )
+            self.optimizer.zero_grad(set_to_none=True)
+            if supported:
+                engine_result = validate_engine_result(
+                    self.training_engine.train_step(request)
+                )
+                validate_and_assign_gradients(parameters, engine_result.param_grads)
 
         cur_lr_sched = self.scheduler.get_last_lr()[0]
-        _model_pred, loss, more_loss = self.wrapper(
-            **input_dict,
-            cur_lr=cur_lr_sched,
-            label=label_dict,
-            task_key=task_key,
-        )
-        loss.backward()
+        if engine_result is None:
+            _model_pred, loss, more_loss = self.wrapper(
+                **input_dict,
+                cur_lr=cur_lr_sched,
+                label=label_dict,
+                task_key=task_key,
+            )
+            loss.backward()
+        else:
+            loss = engine_result.loss
+            more_loss = dict(engine_result.metrics)
 
         if self.gradient_max_norm > 0.0:
             self.nonfinite_grad_guard.update(
@@ -3538,33 +3728,6 @@ class Trainer(AbstractTrainer):
             for key, value in more_loss.items()
             if "l2_" not in key
         }
-
-
-def _learned_part_path(model: torch.nn.Module) -> str | None:
-    """Return the state-dict path of the learned descriptor-fitting part of a model.
-
-    A plain model holds that part as its atomic model and a composition with
-    one learned sub-model, such as a zone-bridging one, as that sub-model, so
-    fine-tuning between the two transfers the part across the paths. A model
-    without a single learned part returns ``None``.
-    """
-    atomic_model = model.atomic_model
-    if getattr(atomic_model, "descriptor", None) is not None:
-        return "atomic_model."
-    learned = [
-        index
-        for index, child in enumerate(getattr(atomic_model, "models", ()))
-        if getattr(child, "descriptor", None) is not None
-    ]
-    return f"atomic_model.models.{learned[0]}." if len(learned) == 1 else None
-
-
-def _move_learned_key(key: str, path: str, source_path: str) -> str:
-    """Rewrite a descriptor or fitting-net key from one learned-part path to another."""
-    for part in ("descriptor.", "fitting_net."):
-        if f".{path}{part}" in key:
-            return key.replace(f".{path}{part}", f".{source_path}{part}", 1)
-    return key
 
 
 def model_change_out_bias(

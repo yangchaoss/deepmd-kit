@@ -794,7 +794,12 @@ class DeepmdData:
             self.batch_set = self._load_set(set_name)
             if self.modifier is not None:
                 self.modifier.modify_data(self.batch_set, self)
-        self.batch_set, _ = self._shuffle_data(self.batch_set)
+        self.batch_set, order = self._shuffle_data(self.batch_set)
+        if hasattr(self, "_checkpoint_order"):
+            previous = self._checkpoint_order
+            if previous is not None and self.get_numb_set() == 1:
+                order = previous[order]
+            self._checkpoint_order = order
         self.reset_get_batch()
 
     def reset_get_batch(self) -> None:
@@ -816,7 +821,9 @@ class DeepmdData:
                     [test_set[kk] for test_set in test_sets], axis=0
                 )
         if shuffle_test:
-            self.test_set, _ = self._shuffle_data(self.test_set)
+            self.test_set, order = self._shuffle_data(self.test_set)
+            if hasattr(self, "_checkpoint_test_order"):
+                self._checkpoint_test_order = order
 
     def _shuffle_data(self, data: dict[str, Any]) -> dict[str, Any]:
         ret = {}

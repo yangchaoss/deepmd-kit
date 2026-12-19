@@ -24,6 +24,10 @@ from deepmd.pt_expt.common import (
 from deepmd.pt_expt.descriptor.base_descriptor import (
     BaseDescriptor,
 )
+
+# Registers the freeze-time measurement of the fitting routes of the fused
+# energy-force operator, which every freeze of a compressed DPA4C model runs.
+from deepmd.pt_expt.kernels import fitting_routes as _fitting_routes  # noqa: F401
 from deepmd.pt_expt.kernels.utils import (
     fused_energy_force_enabled,
     fused_operators_enabled,
@@ -157,6 +161,20 @@ class DescrptDPA4C(DescrptDPA4CDP):
         # once, so a traced graph cannot depend on a later mutation.
         self.use_amp_infer = use_amp_infer()
         self._apply_autocast_policy()
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        # Back-compat: checkpoints written by DeePMD-kit 3.2 hold the gather
+        # tables of the angular moments, which are formed by broadcasting;
+        # the stale entries are dropped so that the strict load succeeds.
+        for name in ("angular_channel_index", "angular_harmonic_index"):
+            state_dict.pop(prefix + name, None)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def call_graph(
         self,
@@ -439,8 +457,8 @@ class DescrptDPA4C(DescrptDPA4CDP):
         if compression is not None:
             obj._set_compression(
                 {
-                    name: torch.as_tensor(compression["@variables"][name])
-                    for name in obj._COMPRESSION_BUFFER_NAMES
+                    name: torch.as_tensor(value)
+                    for name, value in obj._compression_variables(compression).items()
                 }
             )
         return obj

@@ -25,7 +25,7 @@ def graph_edge_dtype(model: Any, lower_kind: str) -> str:
     Returns
     -------
     str
-        ``"float32"`` for eligible compressed DPA1 or DPA4C graph lowers,
+        ``"float32"`` when the graph model requests single-precision edges,
         otherwise ``"float64"``.
     """
     if lower_kind not in ("graph", "dpa1_canonical", "dpa4c_canonical"):

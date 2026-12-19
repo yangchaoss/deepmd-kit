@@ -79,6 +79,19 @@ class TestMaskedAtomMean:
         assert np.isfinite(got)
         np.testing.assert_allclose(got, 0.0, rtol=0, atol=0)
 
+    def test_float32_masked_precision_is_zero_safe(self, monkeypatch) -> None:
+        """The opt-in FP32 path preserves the pooled mean and empty neutral."""
+        monkeypatch.setenv("DP_MASKED_LOSS_PRECISION", "float32")
+        elem = np.array([[[3.0], [12.0]]], dtype=np.float64)
+        mask = np.array([[1.0, 1.0]], dtype=np.float64)
+        got = masked_atom_mean(elem, mask, 1)
+        assert got.dtype == np.dtype(np.float32)
+        np.testing.assert_allclose(got, 7.5, rtol=0, atol=0)
+
+        empty = masked_atom_mean(elem, np.zeros_like(mask), 1)
+        assert empty.dtype == np.dtype(np.float32)
+        np.testing.assert_allclose(empty, 0.0, rtol=0, atol=0)
+
     def test_all_padding_batch_torch_grad_is_not_nan(self) -> None:
         # the guard must keep both the value and the autograd gradient finite
         elem_np = np.random.default_rng(4).random((2, 4, 3))
