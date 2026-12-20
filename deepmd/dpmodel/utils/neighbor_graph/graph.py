@@ -446,7 +446,7 @@ def apply_pair_exclusion(
 
 
 def compact_nodes(
-    graph: NeighborGraph, node_mask: Array
+    graph: NeighborGraph, node_mask: Array, *, validate: bool = True
 ) -> tuple[NeighborGraph, Array]:
     """Renumber a graph onto the subset of its nodes selected by a mask.
 
@@ -469,6 +469,13 @@ def compact_nodes(
     node_mask : Array
         Boolean mask over the flat node axis with shape ``(N,)``, ``True`` for
         the nodes to retain.
+    validate : bool, optional
+        Whether to read the renumbered edges back to the host and reject an
+        edge incident on a dropped node. Defaults to ``True``. The every-batch
+        graph-construction callers set ``False``: every builder rejects an edge
+        touching a phantom by construction, so the check only ever confirms an
+        invariant, and reading a device tensor back on the hot path
+        synchronizes once per step.
 
     Returns
     -------
@@ -518,7 +525,9 @@ def compact_nodes(
     edge_index = xp.reshape(edge_index, graph.edge_index.shape)
     # A dropped node with an edge would leave -1 behind on a real edge, which
     # would silently address the last node of the compacted axis downstream.
-    if bool(xp.any(xp.logical_and(edge_index < 0, graph.edge_mask[None, :]))):
+    if validate and bool(
+        xp.any(xp.logical_and(edge_index < 0, graph.edge_mask[None, :]))
+    ):
         raise ValueError("cannot compact a node that still carries an edge")
     edge_index = xp.astype(
         xp.maximum(edge_index, xp.full_like(edge_index, 0)), graph.edge_index.dtype

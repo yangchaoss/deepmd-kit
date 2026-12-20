@@ -5,6 +5,7 @@ per-frame reductions use segment_sum over frame_id. UNEQUAL per-frame node count
 """
 
 import numpy as np
+import pytest
 
 from deepmd.dpmodel.descriptor.dpa1 import (
     DescrptDPA1,
@@ -139,6 +140,46 @@ def test_compact_nodes_refuses_to_drop_a_node_that_carries_an_edge():
     )
     with pytest.raises(ValueError, match="still carries an edge"):
         compact_nodes(graph, np.array([1, 0, 1], dtype=bool))
+
+
+def test_compact_nodes_fast_path_skips_the_edge_validation():
+    """``validate=False`` compacts without reading the edges back to the host.
+
+    Every builder rejects an edge onto a phantom by construction, so the
+    per-batch graph construction skips the check; the renumbering is unchanged
+    and a violating edge is clamped rather than raised.
+    """
+    from deepmd.dpmodel.utils.neighbor_graph import (
+        NeighborGraph,
+        compact_nodes,
+    )
+
+    node_mask = np.array([1, 1, 1, 0, 1, 1, 0, 0], dtype=bool)
+    valid = NeighborGraph(
+        n_node=np.array([4, 4], dtype=np.int64),
+        edge_index=np.array([[0, 1, 4], [1, 2, 5]], dtype=np.int64),
+        edge_vec=np.arange(9, dtype=np.float64).reshape(3, 3),
+        edge_mask=np.ones(3, dtype=bool),
+    )
+    checked = compact_nodes(valid, node_mask)
+    unchecked = compact_nodes(valid, node_mask, validate=False)
+    np.testing.assert_array_equal(checked[1], unchecked[1])
+    np.testing.assert_array_equal(checked[0].edge_index, unchecked[0].edge_index)
+    np.testing.assert_array_equal(checked[0].n_node, unchecked[0].n_node)
+
+    # A graph whose dropped node still carries an edge: the default rejects it,
+    # the fast path keeps the renumbering and clamps the stale slot to a valid
+    # node instead of failing.
+    violating = NeighborGraph(
+        n_node=np.array([3], dtype=np.int64),
+        edge_index=np.array([[0], [1]], dtype=np.int64),
+        edge_vec=np.zeros((1, 3), dtype=np.float64),
+        edge_mask=np.ones(1, dtype=bool),
+    )
+    with pytest.raises(ValueError, match="still carries an edge"):
+        compact_nodes(violating, np.array([1, 0, 1], dtype=bool))
+    fast, _ = compact_nodes(violating, np.array([1, 0, 1], dtype=bool), validate=False)
+    assert (fast.edge_index >= 0).all()
 
 
 def test_frame_id_rectangular():

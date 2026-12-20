@@ -1125,8 +1125,10 @@ def make_model(
             # every edge, so dropping them from the node axis costs nothing and
             # spares the network from evaluating them. On a batch of uniform
             # atom count the mask is all true and this is a renumbering by the
-            # identity.
-            ng, node_index = compact_nodes(ng, atype_flat >= 0)
+            # identity. The edge check is skipped: the builders never emit an
+            # edge onto a phantom, and reading its result back would sync the
+            # host on every batch.
+            ng, node_index = compact_nodes(ng, atype_flat >= 0, validate=False)
             atype_flat = atype_flat[node_index]
             # graph-lower ABI: aparam/spin are FLAT on the node axis, (N, nda)/(N, 3).
             ap_flat = (

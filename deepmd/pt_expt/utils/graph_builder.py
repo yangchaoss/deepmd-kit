@@ -258,7 +258,7 @@ def build_ragged_neighbor_graph(
     graph = build_neighbor_graph_for_method(
         method, padded_coord, padded_atype, box, rcut, pair_excl, with_csr=with_csr
     )
-    return compact_nodes(graph, padded_atype.reshape(-1) >= 0)[0]
+    return compact_nodes(graph, padded_atype.reshape(-1) >= 0, validate=False)[0]
 
 
 def build_neighbor_graph_for_method(
