@@ -74,6 +74,27 @@ class TestClipGradNorm(unittest.TestCase):
         self.assertTrue(torch.isfinite(total_norm))
         self.assertAlmostEqual(clipped_norm.item(), 2.0, places=5)
 
+    def test_zero_gradients_clip_without_device_ternary_select(self) -> None:
+        # An all-zero gradient must keep the reciprocal guard finite, and the
+        # guard must not dispatch a ternary select, whose backend kernel is not
+        # portable across accumulated dtypes.
+        p = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32, device="cpu"))
+        p.grad = torch.zeros(4, dtype=torch.float32, device="cpu")
+        seen = []
+        original_where = torch.where
+
+        def recording_where(condition, *args, **kwargs):
+            seen.append(condition.dtype)
+            return original_where(condition, *args, **kwargs)
+
+        with patch.object(torch, "where", recording_where):
+            norm = clip_grad_norm_([p], max_norm=1.0)
+
+        self.assertEqual(seen, [])
+        self.assertEqual(norm.dtype, torch.float64)
+        self.assertEqual(norm.item(), 0.0)
+        self.assertTrue(torch.equal(p.grad, torch.zeros(4)))
+
     def test_sharded_path_clips_finite_grads(self) -> None:
         # The non-stable branch (sharded DTensor grads under FSDP2) still clips
         # ordinary replicated gradients correctly.
