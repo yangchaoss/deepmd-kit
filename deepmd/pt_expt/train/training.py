@@ -1112,6 +1112,10 @@ class _CompiledModel(torch.nn.Module):
         # next call will trigger; see :meth:`_report_pending_compile`.
         self._pending_compile: tuple[str, float] | None = None
         self._task_buf_order = task_buf_order
+        # Resolved once from ``_task_buf_order``: the ordered per-task buffer
+        # tuple is stable for the model's lifetime, so it is not rebuilt on
+        # every forward.
+        self._task_buf_args: tuple | None = None
         self._structure_key = structure_key
         self._task_key = task_key
         self._compile_opts = compile_opts
@@ -1127,6 +1131,37 @@ class _CompiledModel(torch.nn.Module):
         # Resolved on the first forward: whether to compile the GRAPH lower
         # (graph-eligible mixed_types descriptors) or the dense forward_lower.
         self._graph_eligible: bool | None = None
+
+    def _task_buffer_args(self) -> tuple:
+        """Return the per-task buffers in the compiled lower's order.
+
+        The buffer objects are stable for the model's lifetime, so the ordered
+        tuple is resolved once; the per-step forward no longer walks the order
+        and looks each buffer up by name on every call.
+        """
+        if self._task_buf_args is not None:
+            return self._task_buf_args
+        if not self._task_buf_order:
+            self._task_buf_args = ()
+            return self._task_buf_args
+        try:
+            atomic_model = getattr(self.original_model, "atomic_model", None)
+            vals: list[torch.Tensor] = []
+            for name in self._task_buf_order:
+                if name.startswith(_AM_PREFIX):
+                    vals.append(atomic_model._buffers[name[len(_AM_PREFIX) :]])
+                else:
+                    # Only a fitting-net buffer needs the fitting net; a
+                    # composition promotes atomic-model buffers alone.
+                    vals.append(getattr(self.original_model.get_fitting_net(), name))
+            self._task_buf_args = tuple(vals)
+        except AttributeError as exc:
+            raise RuntimeError(
+                f"Compiled graph expects task buffers {self._task_buf_order!r} "
+                "but they could not be retrieved from the model. "
+                "This is a bug in the compile path."
+            ) from exc
+        return self._task_buf_args
 
     def _compiled_lower_for(
         self,
@@ -1412,29 +1447,12 @@ class _CompiledModel(torch.nn.Module):
             )
             self._compiled_lower_by_mode[self.training] = compiled_lower
             self._task_buf_order = buf_order
+            self._task_buf_args = None
 
         ext_coord = ext_coord.detach().requires_grad_(True)
 
         if self._task_buf_order:
-            try:
-                _am = getattr(self.original_model, "atomic_model", None)
-                _vals: list[torch.Tensor] = []
-                for _name in self._task_buf_order:
-                    if _name.startswith(_AM_PREFIX):
-                        _actual = _name[len(_AM_PREFIX) :]
-                        _vals.append(_am._buffers[_actual])
-                    else:
-                        # Only a fitting-net buffer needs the fitting net; a
-                        # composition promotes atomic-model buffers alone.
-                        _fitting = self.original_model.get_fitting_net()
-                        _vals.append(getattr(_fitting, _name))
-                task_buf_vals: tuple = tuple(_vals)
-            except AttributeError as exc:
-                raise RuntimeError(
-                    f"Compiled graph expects task buffers {self._task_buf_order!r} "
-                    "but they could not be retrieved from the model. "
-                    "This is a bug in the compile path."
-                ) from exc
+            task_buf_vals: tuple = self._task_buffer_args()
         else:
             task_buf_vals = ()
         # The evaluation graph carries no double-backward, so nothing outside
@@ -1687,9 +1705,11 @@ class _CompiledModel(torch.nn.Module):
             # width with phantom atoms (atype < 0). The builders leave them out
             # of every edge, so dropping them from the node axis costs nothing
             # and spares the network from evaluating them. On a batch of
-            # uniform atom count this is a renumbering by the identity.
+            # uniform atom count this is a renumbering by the identity. The
+            # edge check is skipped so the construction never reads a device
+            # tensor back on the per-step path.
             atype_flat = atype.reshape(n_padded)
-            ng, node_index = compact_nodes(ng, atype_flat >= 0)
+            ng, node_index = compact_nodes(ng, atype_flat >= 0, validate=False)
             atype_flat = atype_flat[node_index]
             if aparam is not None:
                 aparam = aparam[node_index]
@@ -1722,6 +1742,7 @@ class _CompiledModel(torch.nn.Module):
             )
             self._compiled_lower_by_mode[self.training] = compiled_lower
             self._task_buf_order = buf_order
+            self._task_buf_args = None
 
         # Feed a detached, grad-enabled edge_vec leaf: the traced graph's internal
         # ``edge_vec.detach()`` is stripped by ``_strip_saved_tensor_detach`` (as
@@ -1736,25 +1757,7 @@ class _CompiledModel(torch.nn.Module):
         topology_vals = flatten_topologies(releaf_topologies(topologies))
 
         if self._task_buf_order:
-            try:
-                _am = getattr(_model, "atomic_model", None)
-                _vals: list[torch.Tensor] = []
-                for _name in self._task_buf_order:
-                    if _name.startswith(_AM_PREFIX):
-                        _actual = _name[len(_AM_PREFIX) :]
-                        _vals.append(_am._buffers[_actual])
-                    else:
-                        # Only a fitting-net buffer needs the fitting net; a
-                        # composition promotes atomic-model buffers alone.
-                        _fitting = _model.get_fitting_net()
-                        _vals.append(getattr(_fitting, _name))
-                task_buf_vals: tuple = tuple(_vals)
-            except AttributeError as exc:
-                raise RuntimeError(
-                    f"Compiled graph expects task buffers {self._task_buf_order!r} "
-                    "but they could not be retrieved from the model. "
-                    "This is a bug in the compile path."
-                ) from exc
+            task_buf_vals: tuple = self._task_buffer_args()
         else:
             task_buf_vals = ()
 
