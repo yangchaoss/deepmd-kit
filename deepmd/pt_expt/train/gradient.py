@@ -100,7 +100,11 @@ def clip_grad_norm_(
         # factor cancels in the product and keeps the sum of squares finite for
         # any dtype. The ``foreach`` ops fuse the per-parameter passes.
         scale = torch.stack(torch._foreach_norm(grads, float("inf"))).max()
-        scale = torch.where(scale > 0, scale, scale.new_ones(()))
+        # ``where`` keeps the reciprocal finite when every gradient is zero.
+        # ``masked_fill`` expresses the same rule without a ternary select, so
+        # the one-element replacement runs on any device backend, including
+        # those whose ternary kernel does not accept the reduced dtype.
+        scale = scale.masked_fill(scale <= 0, 1)
         scaled = torch._foreach_norm(torch._foreach_div(grads, scale), 2.0)
         total_norm = scale.to(accumulation_dtype) * torch.linalg.vector_norm(
             torch.stack([value.to(accumulation_dtype) for value in scaled])
