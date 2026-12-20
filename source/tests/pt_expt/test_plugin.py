@@ -6,11 +6,12 @@ import sys
 
 
 class _FakeEntryPoint:
-    def __init__(self, calls):
+    def __init__(self, name, calls):
+        self.name = name
         self.calls = calls
 
     def load(self):
-        self.calls.append("load")
+        self.calls.append(self.name)
 
 
 def test_pt_expt_loads_plugin_entry_points(monkeypatch):
@@ -19,7 +20,7 @@ def test_pt_expt_loads_plugin_entry_points(monkeypatch):
 
     def fake_entry_points(*, group=None):
         groups.append(group)
-        return [_FakeEntryPoint(calls)]
+        return [_FakeEntryPoint(f"fake:{group}", calls)]
 
     monkeypatch.setattr(importlib.metadata, "entry_points", fake_entry_points)
 
@@ -59,5 +60,5 @@ def test_pt_expt_loads_plugin_entry_points(monkeypatch):
                 # attribute to leave the parent exactly as we found it.
                 delattr(deepmd_pkg, "pt_expt")
 
-    assert groups == ["deepmd.pt_expt"]
-    assert calls == ["load"]
+    assert groups == ["deepmd.pt_expt", "deepmd.pt_expt.device_plugins"]
+    assert calls == ["fake:deepmd.pt_expt", "fake:deepmd.pt_expt.device_plugins"]
