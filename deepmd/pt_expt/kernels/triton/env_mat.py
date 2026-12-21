@@ -60,6 +60,9 @@ from torch.library import (
 from deepmd.dpmodel.utils.safe_gradient import (
     safe_for_vector_norm,
 )
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
 from deepmd.pt_expt.kernels.utils import (
     triton_infer_level,
 )
@@ -538,7 +541,11 @@ def _env_mat_grad_coord_reference(
 
 
 def _use_triton(coord: Tensor) -> bool:
-    return TRITON_AVAILABLE and coord.is_cuda and coord.dtype == torch.float32
+    return (
+        TRITON_AVAILABLE
+        and triton_handles(coord.device)
+        and coord.dtype == torch.float32
+    )
 
 
 def _launch(coord: Tensor, nlist: Tensor, nnei: int):

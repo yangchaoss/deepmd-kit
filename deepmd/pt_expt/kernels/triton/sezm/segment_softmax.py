@@ -79,6 +79,10 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
+
 __all__ = [
     "SEGMENT_SOFTMAX_TRITON_AVAILABLE",
     "segment_softmax",
@@ -395,7 +399,7 @@ def _use_triton(tensor: Tensor) -> bool:
     """Return whether the fused path serves this tensor's device and dtype."""
     return (
         SEGMENT_SOFTMAX_TRITON_AVAILABLE
-        and tensor.is_cuda
+        and triton_handles(tensor.device)
         and tensor.dtype is torch.float32
     )
 

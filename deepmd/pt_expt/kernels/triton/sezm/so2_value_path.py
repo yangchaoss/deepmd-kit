@@ -104,6 +104,10 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
+
 from .gated_activation import (
     gated_activation_second_order,
     gated_activation_second_order_reference,
@@ -2164,7 +2168,7 @@ def _has_no_edges(n_edge) -> bool:
 def _use_triton(tensor: Tensor) -> bool:
     return (
         SO2_VALUE_PATH_TRITON_AVAILABLE
-        and tensor.is_cuda
+        and triton_handles(tensor.device)
         and tensor.dtype in (torch.float32, torch.bfloat16, torch.float16)
     )
 

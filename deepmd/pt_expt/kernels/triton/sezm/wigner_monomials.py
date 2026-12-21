@@ -40,6 +40,10 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
+
 __all__ = [
     "WIGNER_MONOMIALS_TRITON_AVAILABLE",
     "wigner_monomials",
@@ -337,7 +341,7 @@ if WIGNER_MONOMIALS_TRITON_AVAILABLE:
 def _use_triton(tensor: Tensor) -> bool:
     return (
         WIGNER_MONOMIALS_TRITON_AVAILABLE
-        and tensor.is_cuda
+        and triton_handles(tensor.device)
         and tensor.dtype is torch.float32
     )
 

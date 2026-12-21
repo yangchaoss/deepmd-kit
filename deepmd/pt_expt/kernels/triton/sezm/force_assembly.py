@@ -37,6 +37,10 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
+
 __all__ = [
     "FORCE_ASSEMBLY_TRITON_AVAILABLE",
     "edge_force_assembly",
@@ -149,7 +153,7 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
 def _use_triton(tensor: Tensor) -> bool:
     return (
         FORCE_ASSEMBLY_TRITON_AVAILABLE
-        and tensor.is_cuda
+        and triton_handles(tensor.device)
         and tensor.dtype in (torch.float32, torch.float64)
     )
 

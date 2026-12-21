@@ -78,6 +78,10 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
+
 from .indexing import (
     build_m_major_index,
 )
@@ -1576,7 +1580,7 @@ def _launch_bd_back_so2_bwd(
 def _use_triton(tensor: Tensor) -> bool:
     return (
         TRITON_ROTATION_AVAILABLE
-        and tensor.is_cuda
+        and triton_handles(tensor.device)
         and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
 

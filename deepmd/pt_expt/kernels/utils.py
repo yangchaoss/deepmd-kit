@@ -33,6 +33,31 @@ _INFER_TRUE = ("1", "true", "yes", "on")
 TRITON_INFER_LEVELS = (0, 1, 2, 3)
 
 
+def triton_backend_supports(device_type: str) -> bool:
+    """Return whether the active Triton build has a backend for ``device_type``.
+
+    Triton resolves its backend from the device type of the operands, so a
+    build that ships a backend for a device compiles and launches there even
+    when the tensor does not report itself as CUDA.  CPU resolves to nothing,
+    and so does an accelerator whose Triton port is not installed.
+
+    Parameters
+    ----------
+    device_type
+        The ``torch.device.type`` of the operands.
+
+    Returns
+    -------
+    bool
+        Whether Triton can compile for that device type.
+    """
+    try:
+        import triton.backends as triton_backends
+    except ImportError:  # pragma: no cover - Triton without a backend registry
+        return False
+    return device_type in getattr(triton_backends, "backends", {})
+
+
 def triton_infer_level() -> int:
     """Return the opt-in Triton inference level from ``DP_TRITON_INFER``.
 
