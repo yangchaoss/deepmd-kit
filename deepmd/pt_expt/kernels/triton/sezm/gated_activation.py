@@ -93,6 +93,10 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
+
 from .tile_configs import (
     gated_second_order_config,
 )
@@ -396,7 +400,7 @@ def _use_triton(tensor: Tensor) -> bool:
     """Return whether the fused path serves this tensor's device and dtype."""
     return (
         GATED_ACTIVATION_TRITON_AVAILABLE
-        and tensor.is_cuda
+        and triton_handles(tensor.device)
         and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
 

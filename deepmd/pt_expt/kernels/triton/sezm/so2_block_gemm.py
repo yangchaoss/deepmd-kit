@@ -59,6 +59,10 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
+
 # Activation-gradient backend for the force path.
 #
 # ``False`` (default): the backward uses the eager per-block ``bmm``, whose
@@ -390,7 +394,7 @@ def _launch_backward_dx(
 def _use_triton(tensor: Tensor) -> bool:
     return (
         SO2_BLOCK_GEMM_TRITON_AVAILABLE
-        and tensor.is_cuda
+        and triton_handles(tensor.device)
         and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
 

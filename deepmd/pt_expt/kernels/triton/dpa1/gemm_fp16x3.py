@@ -55,6 +55,9 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
 from deepmd.pt_expt.kernels.triton.dpa1.activation import (
     TRITON_AVAILABLE,
 )
@@ -126,7 +129,11 @@ if TRITON_AVAILABLE:
 
 
 def _use_triton(tensor: Tensor) -> bool:
-    return TRITON_AVAILABLE and tensor.is_cuda and tensor.dtype == torch.float32
+    return (
+        TRITON_AVAILABLE
+        and triton_handles(tensor.device)
+        and tensor.dtype == torch.float32
+    )
 
 
 def _gemm_impl(

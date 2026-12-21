@@ -59,6 +59,10 @@ from torch.library import (
     wrap_triton,
 )
 
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
+
 from .second_order import (
     accumulate,
 )
@@ -727,7 +731,7 @@ def _launch_backward(
 def _use_triton(tensor: Tensor) -> bool:
     return (
         RADIAL_MIX_TRITON_AVAILABLE
-        and tensor.is_cuda
+        and triton_handles(tensor.device)
         and tensor.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
 

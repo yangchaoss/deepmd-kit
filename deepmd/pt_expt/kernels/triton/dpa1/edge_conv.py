@@ -76,6 +76,9 @@ from torch.library import (
 from deepmd.pt_expt.kernels.autotune import (
     register_autotuner,
 )
+from deepmd.pt_expt.kernels.triton.device import (
+    triton_handles,
+)
 from deepmd.pt_expt.kernels.triton.dpa1.activation import (
     TRITON_AVAILABLE,
 )
@@ -455,7 +458,7 @@ if TRITON_AVAILABLE:
 def _use_triton(tensor: Tensor) -> bool:
     return (
         TRITON_AVAILABLE
-        and tensor.is_cuda
+        and triton_handles(tensor.device)
         and tensor.dtype in (torch.float32, torch.float64)
     )
 
