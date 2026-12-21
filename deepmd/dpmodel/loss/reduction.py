@@ -145,11 +145,13 @@ def masked_atom_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
     total_dof = xp.sum(node_mask) * ncomp
     # A batch of nothing but padding has no label to average over, and the
     # ratio would be 0/0 = NaN -- poisoning the whole batch loss and, under
-    # autograd, its gradient. The division still runs on a safe denominator so
-    # that the discarded branch stays differentiable.
-    has_dof = total_dof > 0
-    safe_dof = xp.where(has_dof, total_dof, xp.ones_like(total_dof))
-    return xp.where(has_dof, total / safe_dof, xp.zeros_like(total))
+    # autograd, its gradient. ``safe_denominator`` lifts only the zeros so the
+    # division stays finite and differentiable, and multiplying by the mask
+    # zeroes the discarded frame without a ternary ``where`` (which some device
+    # backends reject for a reduced scalar).
+    has_dof = xp.astype(total_dof > 0, total_dof.dtype)
+    safe_dof = safe_denominator(total_dof, xp)
+    return (total / safe_dof) * has_dof
 
 
 def masked_pair_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
@@ -183,11 +185,11 @@ def masked_pair_mean(elem: Array, maskf: Array, ncomp: int) -> Array:
     masked = elem * component_mask[:, :, None] * component_mask[:, None, :]
     per_frame_sum = xp.sum(xp.reshape(masked, (nf, -1)), axis=-1)
     per_frame_dof = xp.square(xp.sum(component_mask, axis=-1))
-    has_dof = per_frame_dof > 0
-    safe_dof = xp.where(has_dof, per_frame_dof, xp.ones_like(per_frame_dof))
-    per_frame = xp.where(
-        has_dof, per_frame_sum / safe_dof, xp.zeros_like(per_frame_sum)
-    )
+    # A frame with no valid pair has an undefined mean; lift the zero divisor and
+    # zero the numerator by mask multiplication (no ternary ``where``).
+    has_dof = xp.astype(per_frame_dof > 0, per_frame_dof.dtype)
+    safe_dof = safe_denominator(per_frame_dof, xp)
+    per_frame = (per_frame_sum / safe_dof) * has_dof
     return xp.mean(per_frame)
 
 
