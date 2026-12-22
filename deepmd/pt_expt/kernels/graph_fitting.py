@@ -67,6 +67,7 @@ from deepmd.pt_expt.kernels.utils import (
 __all__ = [
     "FittingArguments",
     "energy_and_input_gradient",
+    "ensure_schemas",
     "ensure_registered",
     "fitting_eligible",
     "fitting_operator_arguments",
@@ -81,6 +82,30 @@ __all__ = [
 #: grid still spans many waves of the device.
 #: ``DP_NODE_TILE`` overrides it; zero evaluates the whole node axis at once.
 _DEFAULT_TILE = 131072
+_schema_library = None
+
+
+def ensure_schemas() -> bool:
+    """Define missing graph fitting schemas without registering device kernels."""
+    global _schema_library
+    schemas = (
+        "graph_fitting(Tensor x, Tensor atype, Tensor[] ws, Tensor[] bs, int[] resnets, Tensor w_head, Tensor b_head, Tensor bias_atom_e, int act) -> (Tensor e, Tensor saved)",
+        "graph_fitting_backward(Tensor d_e, Tensor saved, Tensor[] ws, Tensor[] bs, int[] resnets, Tensor w_head, int act) -> Tensor",
+        "graph_fitting_energy_gradient(Tensor(a!) x, Tensor atype, Tensor[] ws, Tensor[] bs, int[] resnets, Tensor w_head, Tensor b_head, Tensor bias_atom_e, int act, Tensor seed, int tile) -> Tensor",
+    )
+    missing = []
+    for schema in schemas:
+        name = schema.split("(", 1)[0]
+        try:
+            torch._C._dispatch_find_schema_or_throw(f"deepmd::{name}", "")
+        except RuntimeError:
+            missing.append(schema)
+    if missing:
+        if _schema_library is None:
+            _schema_library = torch.library.Library("deepmd", "FRAGMENT")
+        for schema in missing:
+            _schema_library.define(schema)
+    return bool(missing)
 
 
 def node_tile() -> int:
