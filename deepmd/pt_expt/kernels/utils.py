@@ -32,6 +32,11 @@ _INFER_TRUE = ("1", "true", "yes", "on")
 
 TRITON_INFER_LEVELS = (0, 1, 2, 3)
 
+# Device types whose operators this build registers a dispatcher kernel for.
+# A backend device outside this table has no registered kernel, so every
+# selector below fails closed instead of guessing a key.
+_DISPATCH_KEYS = {"cuda": "CUDA", "cpu": "CPU"}
+
 
 def triton_backend_supports(device_type: str) -> bool:
     """Return whether the active Triton build has a backend for ``device_type``.
@@ -307,7 +312,9 @@ def fused_operators_enabled() -> bool:
         Whether the descriptor, fitting and force-assembly operators of the
         backend device are selectable.
     """
-    return cuda_infer_level() >= 1 if backend_device_type() == "cuda" else True
+    if backend_device_type() == "cuda":
+        return cuda_infer_level() >= 1
+    return backend_device_type() in _DISPATCH_KEYS
 
 
 def fused_energy_force_enabled() -> bool:
@@ -322,7 +329,9 @@ def fused_energy_force_enabled() -> bool:
     bool
         Whether the composition is selectable on the backend device.
     """
-    return cuda_infer_level() >= 2 if backend_device_type() == "cuda" else True
+    if backend_device_type() == "cuda":
+        return cuda_infer_level() >= 2
+    return backend_device_type() in _DISPATCH_KEYS
 
 
 def operator_available(name: str) -> bool:
@@ -349,7 +358,9 @@ def operator_available(name: str) -> bool:
         torch._ops.OpOverloadPacket,
     ):
         return False
-    key = "CUDA" if backend_device_type() == "cuda" else "CPU"
+    key = _DISPATCH_KEYS.get(backend_device_type())
+    if key is None:
+        return False
     return torch._C._dispatch_has_kernel_for_dispatch_key(f"deepmd::{name}", key)
 
 
