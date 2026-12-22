@@ -17,6 +17,7 @@ import types
 import torch
 
 from deepmd.pt_expt.kernels.triton.device import (
+    register_triton_order_cap,
     triton_handles,
 )
 from deepmd.pt_expt.kernels.utils import (
@@ -57,3 +58,16 @@ def test_absent_registry_fails_closed(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "triton.backends", None)
     assert triton_backend_supports("cuda") is False
     assert triton_handles(torch.device("cpu")) is False
+
+
+def test_operation_order_caps(monkeypatch) -> None:
+    _install_registry(monkeypatch, ("cpu", "cuda"))
+    device = torch.device("cpu")
+    register_triton_order_cap("cpu", {"kernel": 0})
+    assert triton_handles(device) is triton_backend_supports("cpu")
+    assert not triton_handles(device, "kernel", 1)
+    register_triton_order_cap("cpu", {"kernel": 1})
+    assert triton_handles(device, "kernel", 0)
+    assert triton_handles(device, "kernel", 1)
+    assert not triton_handles(device, "kernel", 2)
+    assert triton_handles(torch.device("cuda:0"), "kernel", 99)

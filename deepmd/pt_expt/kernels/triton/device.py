@@ -9,9 +9,18 @@ from deepmd.pt_expt.kernels.utils import (
     triton_backend_supports,
 )
 
+_TRITON_ORDER_CAPS: dict[str, dict[str, int]] = {}
 
-def triton_handles(device: torch.device) -> bool:
+
+def register_triton_order_cap(device_type: str, caps: dict[str, int]) -> None:
+    """Register per-operation maximum derivative orders for a device."""
+    _TRITON_ORDER_CAPS[device_type] = dict(caps)
+
+
+def triton_handles(device: torch.device, op: str | None = None, order: int = 0) -> bool:
     """Return whether Triton can compile a kernel launched on ``device``.
+
+    Derivative orders are fwd=0, bwd1=1, and bwd2=2.
 
     Triton picks its backend from the operand's device *type* at launch time,
     so a build that ships a backend for a device compiles and launches there
@@ -30,4 +39,7 @@ def triton_handles(device: torch.device) -> bool:
     bool
         Whether Triton has a backend for ``device.type``.
     """
-    return triton_backend_supports(device.type)
+    caps = _TRITON_ORDER_CAPS.get(device.type)
+    return triton_backend_supports(device.type) and (
+        op is None or caps is None or order <= caps.get(op, 2)
+    )
