@@ -3919,23 +3919,55 @@ def _rotate_mix_bwd_backward(ctx, grad_grad_x, grad_grad_wigner, grad_grad_kc):
     """
     grad_u, x, src, wigner, kc, cb = ctx.saved_tensors
     lmax, n_focus, rank = ctx.lmax, ctx.n_focus, ctx.rank
+    use_triton_bwd2 = triton_handles(
+        x.device, "sezm_triton::so2_rotate_mix", order=2
+    )
     h_x, h_wigner, h_kc = grad_grad_x, grad_grad_wigner, grad_grad_kc
     if h_x is None and h_wigner is None and h_kc is None:
         return (None,) * 9
 
     edge_src = torch.arange(src.shape[0], device=src.device, dtype=src.dtype)
 
-    def forward(x_arg: Tensor, src_arg: Tensor, w_arg: Tensor, k_arg: Tensor) -> Tensor:
-        return _rotate_mix_op(
-            x_arg, src_arg, edge_src, edge_src, w_arg, k_arg, cb, lmax, n_focus, rank
-        )
+    if use_triton_bwd2:
 
-    def backward(
-        x_arg: Tensor, src_arg: Tensor, w_arg: Tensor, k_arg: Tensor
-    ) -> tuple[Tensor, ...]:
-        return _rotate_mix_bwd_op(
-            grad_u, x_arg, src_arg, w_arg, k_arg, cb, lmax, n_focus, rank
-        )
+        def forward(
+            x_arg: Tensor, src_arg: Tensor, w_arg: Tensor, k_arg: Tensor
+        ) -> Tensor:
+            return _rotate_mix_op(
+                x_arg,
+                src_arg,
+                edge_src,
+                edge_src,
+                w_arg,
+                k_arg,
+                cb,
+                lmax,
+                n_focus,
+                rank,
+            )
+
+        def backward(
+            x_arg: Tensor, src_arg: Tensor, w_arg: Tensor, k_arg: Tensor
+        ) -> tuple[Tensor, ...]:
+            return _rotate_mix_bwd_op(
+                grad_u, x_arg, src_arg, w_arg, k_arg, cb, lmax, n_focus, rank
+            )
+
+    else:
+
+        def forward(
+            x_arg: Tensor, src_arg: Tensor, w_arg: Tensor, k_arg: Tensor
+        ) -> Tensor:
+            return _rotate_mix_reference(
+                x_arg, src_arg, w_arg, k_arg, cb, lmax, n_focus, rank
+            )
+
+        def backward(
+            x_arg: Tensor, src_arg: Tensor, w_arg: Tensor, k_arg: Tensor
+        ) -> tuple[Tensor, ...]:
+            return _rotate_mix_backward_reference(
+                grad_u, x_arg, src_arg, w_arg, k_arg, cb, lmax, n_focus, rank
+            )
 
     def basis_grad(
         x_arg: Tensor, src_arg: Tensor, w_arg: Tensor, k_arg: Tensor
