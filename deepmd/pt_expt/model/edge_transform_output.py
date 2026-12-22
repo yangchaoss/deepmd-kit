@@ -297,14 +297,14 @@ def edge_energy_deriv(
                 edge_force_assembly,
             )
 
-        g = torch.where(edge_mask[:, None], g_e, torch.zeros_like(g_e))
         force, atom_virial_flat = edge_force_assembly(
-            g.contiguous(),
+            g_e.contiguous(),
             edge_vec.detach().contiguous(),
             destination_order,
             destination_row_ptr,
             source_order,
             source_row_ptr,
+            edge_mask=edge_mask.contiguous(),
         )
         atom_virial = atom_virial_flat.reshape(-1, 3, 3)
         n_cap = node_capacity if node_capacity is not None else force.shape[0]

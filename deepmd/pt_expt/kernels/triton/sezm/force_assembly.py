@@ -65,8 +65,11 @@ def _force_assembly_reference(
     dst_row_ptr: Tensor,
     src_order: Tensor,
     src_row_ptr: Tensor,
+    edge_mask: Tensor,
 ) -> tuple[Tensor, Tensor]:
     """Eager ground truth built from the CSR topology via ``index_add``."""
+    g = torch.where(edge_mask[:, None], g, torch.zeros_like(g))
+    edge_vec = torch.where(edge_mask[:, None], edge_vec, torch.zeros_like(edge_vec))
     n_ext = dst_row_ptr.shape[0] - 1
     ar = torch.arange(n_ext, device=g.device, dtype=dst_order.dtype)
     dst = torch.repeat_interleave(ar, dst_row_ptr[1:] - dst_row_ptr[:-1])
@@ -93,6 +96,7 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
     def _force_segment_kernel(
         g_ptr,  # (E, 3) per-edge energy gradient
         ev_ptr,  # (E, 3) per-edge displacement
+        edge_mask_ptr,
         order_ptr,  # (E,) edge ids sorted by the segment key
         row_ptr_ptr,  # (N_ext + 1,) CSR offsets into ``order``
         f_ptr,  # (N_ext, 3)
@@ -121,14 +125,21 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
             acc_w = tl.zeros((16,), dtype=tl.float64)
         for i in range(beg, end):
             e = tl.load(order_ptr + i).to(tl.int64)
-            g_vec = tl.load(g_ptr + e * 3 + kf, mask=f_mask, other=0.0).to(tl.float64)
+            edge_valid = tl.load(edge_mask_ptr + e)
+            g_vec = tl.load(
+                g_ptr + e * 3 + kf, mask=f_mask & edge_valid, other=0.0
+            ).to(tl.float64)
             acc_f += g_vec
             if COMPUTE_VIRIAL:
-                v_j = tl.load(ev_ptr + e * 3 + kw % 4, mask=(kw % 4) < 3, other=0.0).to(
+                v_j = tl.load(
+                    ev_ptr + e * 3 + kw % 4,
+                    mask=((kw % 4) < 3) & edge_valid,
+                    other=0.0,
+                ).to(
                     tl.float64
                 )
                 g_k = tl.load(
-                    g_ptr + e * 3 + kw // 4, mask=(kw // 4) < 3, other=0.0
+                    g_ptr + e * 3 + kw // 4, mask=((kw // 4) < 3) & edge_valid, other=0.0
                 ).to(tl.float64)
                 acc_w -= g_k * v_j
         acc_f = acc_f * FORCE_SIGN
@@ -165,10 +176,11 @@ def _force_assembly_impl(
     dst_row_ptr: Tensor,
     src_order: Tensor,
     src_row_ptr: Tensor,
+    edge_mask: Tensor,
 ) -> tuple[Tensor, Tensor]:
     if not _use_triton(g):
         return _force_assembly_reference(
-            g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr
+            g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr, edge_mask
         )
     n_ext = dst_row_ptr.shape[0] - 1
     force = torch.empty((n_ext, 3), dtype=g.dtype, device=g.device)
@@ -176,6 +188,7 @@ def _force_assembly_impl(
     wrap_triton(_force_segment_kernel)[(n_ext,)](
         g,
         edge_vec,
+        edge_mask,
         dst_order,
         dst_row_ptr,
         force,
@@ -189,6 +202,7 @@ def _force_assembly_impl(
     wrap_triton(_force_segment_kernel)[(n_ext,)](
         g,
         edge_vec,
+        edge_mask,
         src_order,
         src_row_ptr,
         force,
@@ -208,7 +222,7 @@ _force_assembly_op = torch.library.triton_op(
 
 
 @_force_assembly_op.register_fake
-def _(g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr):
+def _(g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr, edge_mask):
     n_ext = dst_row_ptr.shape[0] - 1
     return g.new_empty((n_ext, 3)), g.new_empty((n_ext, 9))
 
@@ -220,6 +234,7 @@ def edge_force_assembly(
     dst_row_ptr: Tensor,
     src_order: Tensor,
     src_row_ptr: Tensor,
+    edge_mask: Tensor,
 ) -> tuple[Tensor, Tensor]:
     """Assemble the extended force and per-atom virial from edge gradients.
 
@@ -229,6 +244,7 @@ def edge_force_assembly(
         Per-edge energy gradient ``dE / d(edge_vec)`` with shape (E, 3).
     edge_vec : Tensor
         Per-edge displacement vectors with shape (E, 3).
+    edge_mask : Tensor, boolean validity mask with shape (E,).
     dst_order, src_order : Tensor
         Edge ids sorted by destination / source extended index, each with
         shape (E,) (from ``torch.argsort``).
@@ -246,5 +262,5 @@ def edge_force_assembly(
         the source endpoint of each edge.
     """
     return _force_assembly_op(
-        g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr
+        g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr, edge_mask
     )
