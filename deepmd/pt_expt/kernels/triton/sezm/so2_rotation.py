@@ -1641,7 +1641,9 @@ def _rotate_back_bwd_impl(
     coeff_index: Tensor,
     dim_full: int,
 ) -> tuple[Tensor, Tensor]:
-    if not _use_triton(x_local):
+    if not triton_handles(
+        x_local.device, "sezm_triton::rotate_back", order=1
+    ) or not _use_triton(x_local):
         return _rotate_back_bwd_eager(grad_out, x_local, wigner, coeff_index, dim_full)
     return _launch_rotate_back_bwd(
         grad_out.contiguous(),
@@ -1887,9 +1889,21 @@ def _block_to_local_bwd_setup_context(ctx, inputs, output):
 def _block_to_local_bwd_backward(ctx, grad_grad_x, grad_grad_wigner):
     """Second order of the block rotation, bilinear in ``(x, wigner)``."""
     grad_out, x, src, wigner = ctx.saved_tensors
+    if triton_handles(x.device, "sezm_triton::rotate_to_local_block", order=2):
+        forward = lambda a, b: _block_to_local_op(a, src, b, ctx.lmax)
+        backward = lambda a, b: _block_to_local_bwd_op(
+            grad_out, a, src, b, ctx.lmax
+        )
+    else:
+        coeff = build_m_major_index(int(ctx.lmax), 1, device=x.device)
+        dim = (int(ctx.lmax) + 1) ** 2
+        forward = lambda a, b: rotate_to_local_reference(a, src, b, coeff, dim)
+        backward = lambda a, b: _rotate_to_local_bwd_eager(
+            grad_out, a, src, b, coeff, dim
+        )
     grad_grad_out, grad_x, grad_wigner = bilinear_second_order(
-        lambda a, b: _block_to_local_op(a, src, b, ctx.lmax),
-        lambda a, b: _block_to_local_bwd_op(grad_out, a, src, b, ctx.lmax),
+        forward,
+        backward,
         x,
         wigner,
         grad_grad_x,
@@ -1921,9 +1935,21 @@ def _block_back_bwd_setup_context(ctx, inputs, output):
 def _block_back_bwd_backward(ctx, grad_grad_x_local, grad_grad_wigner):
     """Second order of the block inverse rotation, bilinear in its operands."""
     grad_out, x_local, wigner = ctx.saved_tensors
+    if triton_handles(
+        x_local.device, "sezm_triton::rotate_back_block", order=2
+    ):
+        forward = lambda a, b: _block_back_op(a, b, ctx.lmax)
+        backward = lambda a, b: _block_back_bwd_op(grad_out, a, b, ctx.lmax)
+    else:
+        coeff = build_m_major_index(int(ctx.lmax), 1, device=x_local.device)
+        dim = (int(ctx.lmax) + 1) ** 2
+        forward = lambda a, b: rotate_back_reference(a, b, coeff, dim)
+        backward = lambda a, b: _rotate_back_bwd_eager(
+            grad_out, a, b, coeff, dim
+        )
     grad_grad_out, grad_x_local, grad_wigner = bilinear_second_order(
-        lambda a, b: _block_back_op(a, b, ctx.lmax),
-        lambda a, b: _block_back_bwd_op(grad_out, a, b, ctx.lmax),
+        forward,
+        backward,
         x_local,
         wigner,
         grad_grad_x_local,
@@ -2083,9 +2109,27 @@ def _block_back_so2_bwd_setup_context(ctx, inputs, output):
 def _block_back_so2_bwd_backward(ctx, grad_grad_x_local, grad_grad_wigner):
     """Second order of the per-focus inverse rotation, bilinear in its operands."""
     grad_out, x_local_4d, wigner = ctx.saved_tensors
+    if triton_handles(x_local_4d.device, "sezm_triton::rotate_back_block_so2", order=2):
+        forward = lambda a, b: _block_back_so2_op(a, b, ctx.lmax)
+        backward = lambda a, b: _block_back_so2_bwd_op(
+            grad_out, a, b, ctx.lmax
+        )
+    else:
+        coeff = build_m_major_index(int(ctx.lmax), 1, device=x_local_4d.device)
+        dim = (int(ctx.lmax) + 1) ** 2
+
+        def forward(a, b):
+            x_std = a.transpose(1, 2).reshape(a.shape[0], a.shape[2], -1)
+            return rotate_back_reference(x_std, b, coeff, dim)
+
+        def backward(a, b):
+            x_std = a.transpose(1, 2).reshape(a.shape[0], a.shape[2], -1)
+            grad_x, grad_wigner = _rotate_back_bwd_eager(grad_out, x_std, b, coeff, dim)
+            return grad_x.view_as(a.transpose(1, 2)).transpose(1, 2), grad_wigner
+
     grad_grad_out, grad_x_local, grad_wigner = bilinear_second_order(
-        lambda a, b: _block_back_so2_op(a, b, ctx.lmax),
-        lambda a, b: _block_back_so2_bwd_op(grad_out, a, b, ctx.lmax),
+        forward,
+        backward,
         x_local_4d,
         wigner,
         grad_grad_x_local,
