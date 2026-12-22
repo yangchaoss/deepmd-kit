@@ -183,7 +183,7 @@ class WignerDCalculator(WignerDCalculatorDP):
         exponents = self._monomial_exponents_flat.get(exp_name)
         if (
             exponents is not None
-            and edge_quaternion.is_cuda
+            and edge_quaternion.device.type != "cpu"
             and not self.training
             and (self._use_triton_monomials or self._use_cutile_monomials)
         ):
@@ -210,7 +210,7 @@ class WignerDCalculator(WignerDCalculatorDP):
         exponents = self._monomial_exponents_flat.get("exp_l2")
         if (
             exponents is not None
-            and edge_quaternion.is_cuda
+            and edge_quaternion.device.type != "cpu"
             and not self.training
             and (self._use_triton_monomials or self._use_cutile_monomials)
         ):
