@@ -1859,11 +1859,19 @@ def _bwd_backward(ctx, grad_grad_x_local, grad_grad_wigner, grad_grad_alpha):
     """
     grad_out, x_local, wigner, rescale, alpha, order, row_ptr, dst = ctx.saved_tensors
     lmax, n_head = ctx.lmax, ctx.n_head
+    use_triton_bwd2 = triton_handles(
+        x_local.device, "sezm_triton::flash_atten_aggregate", order=2
+    )
     h_x, h_wigner, h_alpha = grad_grad_x_local, grad_grad_wigner, grad_grad_alpha
     if h_x is None and h_wigner is None and h_alpha is None:
         return (None,) * 10
 
-    if h_x is not None and h_wigner is not None and h_alpha is not None:
+    if (
+        use_triton_bwd2
+        and h_x is not None
+        and h_wigner is not None
+        and h_alpha is not None
+    ):
         # The force-loss trace materializes every cotangent, so this is the
         # production branch: one gather pass and one edge pass replace the
         # three forward and three backward re-entries of the substitution
@@ -1910,15 +1918,43 @@ def _bwd_backward(ctx, grad_grad_x_local, grad_grad_wigner, grad_grad_alpha):
             None,
         )
 
-    def forward(x_arg: Tensor, w_arg: Tensor, a_arg: Tensor) -> Tensor:
-        return _flash_op(
-            x_arg, w_arg, rescale, a_arg, order, row_ptr, dst, lmax, n_head
-        )
+    if use_triton_bwd2:
 
-    def backward(x_arg: Tensor, w_arg: Tensor, a_arg: Tensor) -> tuple[Tensor, ...]:
-        return _flash_bwd_op(
-            grad_out, x_arg, w_arg, rescale, a_arg, order, row_ptr, dst, lmax, n_head
-        )
+        def forward(x_arg: Tensor, w_arg: Tensor, a_arg: Tensor) -> Tensor:
+            return _flash_op(
+                x_arg, w_arg, rescale, a_arg, order, row_ptr, dst, lmax, n_head
+            )
+
+        def backward(
+            x_arg: Tensor, w_arg: Tensor, a_arg: Tensor
+        ) -> tuple[Tensor, ...]:
+            return _flash_bwd_op(
+                grad_out,
+                x_arg,
+                w_arg,
+                rescale,
+                a_arg,
+                order,
+                row_ptr,
+                dst,
+                lmax,
+                n_head,
+            )
+
+    else:
+        n_nodes = row_ptr.shape[0] - 1
+
+        def forward(x_arg: Tensor, w_arg: Tensor, a_arg: Tensor) -> Tensor:
+            return flash_atten_aggregate_reference(
+                x_arg, w_arg, rescale, a_arg, dst, n_nodes, lmax, n_head
+            )
+
+        def backward(
+            x_arg: Tensor, w_arg: Tensor, a_arg: Tensor
+        ) -> tuple[Tensor, ...]:
+            return _flash_atten_backward_reference(
+                grad_out, x_arg, w_arg, rescale, a_arg, dst, lmax, n_head
+            )
 
     grad_grad_out: Tensor | None = None
     grad_x: Tensor | None = None
