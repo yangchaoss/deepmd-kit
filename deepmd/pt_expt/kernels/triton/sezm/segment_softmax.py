@@ -462,6 +462,40 @@ def _seg_softmax_impl(
     return alpha, alpha_null
 
 
+def _segment_ids(order: Tensor, row_ptr: Tensor) -> Tensor:
+    """Segment index of every destination-sorted edge position."""
+    return torch.repeat_interleave(
+        torch.arange(row_ptr.shape[0] - 1, device=order.device), row_ptr.diff()
+    )
+
+
+def _seg_softmax_bwd_reference(
+    galpha: Tensor,
+    alpha: Tensor,
+    alpha_null: Tensor,
+    edge_env: Tensor,
+    order: Tensor,
+    row_ptr: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Eager first order, used wherever the fused kernel is unavailable."""
+    n_edge, n_channel = galpha.shape
+    node = _segment_ids(order, row_ptr)
+    a = alpha.index_select(0, order)
+    ga = galpha.index_select(0, order)
+    s = alpha.new_zeros(row_ptr.shape[0] - 1, n_channel).index_add_(0, node, a * ga)
+    s_edge = s.index_select(0, node)
+    glogit_edge = a * (ga - s_edge)
+    env = edge_env.index_select(0, order)
+    active = env > 0.0
+    env_safe = torch.where(active, env, torch.ones_like(env))
+    genv_edge = torch.where(
+        active, glogit_edge.sum(1) * 2.0 / env_safe, torch.zeros_like(env)
+    )
+    glogit = alpha.new_zeros(n_edge, n_channel).index_copy_(0, order, glogit_edge)
+    genv = edge_env.new_zeros(n_edge).index_copy_(0, order, genv_edge)
+    return glogit, genv, -alpha_null * s
+
+
 def _seg_softmax_bwd_impl(
     galpha: Tensor,
     logits: Tensor,
@@ -481,6 +515,10 @@ def _seg_softmax_bwd_impl(
     the cotangents their autograd edge while the weight operands are declared
     non-differentiable.
     """
+    if not _use_triton(galpha):
+        return _seg_softmax_bwd_reference(
+            galpha, alpha, alpha_null, edge_env, order, row_ptr
+        )
     n_edge, n_channel = galpha.shape
     n_nodes = row_ptr.shape[0] - 1
     glogit = torch.empty_like(galpha)
@@ -509,6 +547,59 @@ def _seg_softmax_bwd_impl(
     return glogit, genv, gnull
 
 
+def _seg_softmax_2nd_reference(
+    h_logit: Tensor,
+    h_env: Tensor,
+    h_null: Tensor,
+    galpha: Tensor,
+    alpha: Tensor,
+    alpha_null: Tensor,
+    edge_env: Tensor,
+    order: Tensor,
+    row_ptr: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Eager second order, used wherever the fused kernel is unavailable."""
+    n_edge, n_channel = galpha.shape
+    n_nodes = row_ptr.shape[0] - 1
+    node = _segment_ids(order, row_ptr)
+    env = edge_env.index_select(0, order)
+    active = env > 0.0
+    env_safe = torch.where(active, env, torch.ones_like(env))
+    henv = h_env.index_select(0, order)
+    a = alpha.index_select(0, order)
+    ga = galpha.index_select(0, order)
+    h = h_logit.index_select(0, order) + torch.where(
+        active, henv * 2.0 / env_safe, torch.zeros_like(env)
+    ).unsqueeze(1)
+
+    def segment_sum(values: Tensor) -> Tensor:
+        return values.new_zeros(n_nodes, n_channel).index_add_(0, node, values)
+
+    s = segment_sum(a * ga)
+    t = segment_sum(a * h)
+    u = segment_sum(a * h * ga)
+    h0a0 = h_null * alpha_null
+    q_seg = u - 2.0 * t * s - 2.0 * h0a0 * s
+    s_edge, t_edge = s.index_select(0, node), t.index_select(0, node)
+    h0a0_edge, q_edge = h0a0.index_select(0, node), q_seg.index_select(0, node)
+    dgalpha_edge = a * (h - t_edge - h0a0_edge)
+    q = h * ga - h * s_edge - (t_edge + h0a0_edge) * ga
+    dlogit_edge = a * (q - q_edge)
+    glogit_edge = a * (ga - s_edge)
+    denv_edge = torch.where(
+        active,
+        dlogit_edge.sum(1) * 2.0 / env_safe
+        - henv * glogit_edge.sum(1) * 2.0 / (env_safe * env_safe),
+        torch.zeros_like(env),
+    )
+    return (
+        galpha.new_zeros(n_edge, n_channel).index_copy_(0, order, dgalpha_edge),
+        galpha.new_zeros(n_edge, n_channel).index_copy_(0, order, dlogit_edge),
+        edge_env.new_zeros(n_edge).index_copy_(0, order, denv_edge),
+        alpha_null * (-h_null * s - q_seg),
+    )
+
+
 def _seg_softmax_2nd_impl(
     h_logit: Tensor,
     h_env: Tensor,
@@ -526,6 +617,10 @@ def _seg_softmax_2nd_impl(
     particular arrives expanded from the reduced ``(C,)`` gradient), so every
     kernel operand is compacted to the flat layout the pointers assume.
     """
+    if not _use_triton(galpha):
+        return _seg_softmax_2nd_reference(
+            h_logit, h_env, h_null, galpha, alpha, alpha_null, edge_env, order, row_ptr
+        )
     n_edge, n_channel = galpha.shape
     n_nodes = row_ptr.shape[0] - 1
     dgalpha = torch.empty_like(galpha)
