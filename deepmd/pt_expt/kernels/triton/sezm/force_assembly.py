@@ -153,7 +153,7 @@ if FORCE_ASSEMBLY_TRITON_AVAILABLE:
 def _use_triton(tensor: Tensor) -> bool:
     return (
         FORCE_ASSEMBLY_TRITON_AVAILABLE
-        and triton_handles(tensor.device)
+        and triton_handles(tensor.device, op="edge_force_assembly")
         and tensor.dtype in (torch.float32, torch.float64)
     )
 
