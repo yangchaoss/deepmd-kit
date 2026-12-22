@@ -236,6 +236,9 @@ def edge_force_assembly(
     dst_row_ptr: Tensor,
     src_order: Tensor,
     src_row_ptr: Tensor,
+    edge_mask: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Assemble the force and per-atom virial from the per-edge energy gradient."""
+    if edge_mask is not None:
+        grad = torch.where(edge_mask[:, None], grad, torch.zeros_like(grad))
     return _force_op(grad, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr)

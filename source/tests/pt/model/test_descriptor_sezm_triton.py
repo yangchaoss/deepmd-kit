@@ -1142,8 +1142,9 @@ class TestSeZMTritonForceAssembly(unittest.TestCase):
             n_edge, n_ext, "cuda", generator
         )
 
+        edge_mask = torch.ones_like(dst_order, dtype=torch.bool)
         force, virial = edge_force_assembly(
-            g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr
+            g, edge_vec, dst_order, dst_row_ptr, src_order, src_row_ptr, edge_mask=edge_mask
         )
 
         force_ref = torch.zeros(n_ext, 3, device="cuda")
@@ -1155,6 +1156,27 @@ class TestSeZMTritonForceAssembly(unittest.TestCase):
 
         torch.testing.assert_close(force, force_ref, atol=1e-4, rtol=1e-5)
         torch.testing.assert_close(virial, virial_ref, atol=1e-4, rtol=1e-5)
+
+    def test_masked_nonfinite_edges_match_where(self):
+        from deepmd.pt_expt.kernels.triton.sezm.force_assembly import (
+            edge_force_assembly,
+        )
+
+        generator = torch.Generator(device="cuda").manual_seed(17)
+        n_edge, n_ext = 64, 16
+        csr = self._topology(n_edge, n_ext, "cuda", generator)[2:]
+        edge_mask = torch.arange(n_edge, device="cuda") % 5 != 0
+        for dtype in (torch.float32, torch.float64):
+            g = torch.randn(n_edge, 3, device="cuda", dtype=dtype, generator=generator)
+            edge_vec = torch.randn_like(g)
+            g[~edge_mask], edge_vec[~edge_mask] = float("nan"), float("inf")
+            got = edge_force_assembly(g, edge_vec, *csr, edge_mask=edge_mask)
+            ref_g = torch.where(edge_mask[:, None], g, torch.zeros_like(g))
+            ref_vec = torch.where(edge_mask[:, None], edge_vec, torch.zeros_like(edge_vec))
+            ref = edge_force_assembly(
+                ref_g, ref_vec, *csr, edge_mask=torch.ones_like(edge_mask)
+            )
+            assert all(torch.equal(actual, expected) for actual, expected in zip(got, ref))
 
 
 @_GPU_KERNELS
