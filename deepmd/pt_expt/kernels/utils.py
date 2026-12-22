@@ -37,6 +37,14 @@ TRITON_INFER_LEVELS = (0, 1, 2, 3)
 # selector below fails closed instead of guessing a key.
 _DISPATCH_KEYS = {"cuda": "CUDA", "cpu": "CPU"}
 
+# Hardware-default Triton levels per device type, set by a device plugin.
+_DEFAULT_TRITON_LEVELS: dict[str, dict[str, int]] = {}
+
+
+def register_dispatch_key(device_type: str, dispatch_key: str) -> None:
+    """Register the dispatcher key that serves ``device_type``."""
+    _DISPATCH_KEYS[device_type] = dispatch_key
+
 
 def triton_backend_supports(device_type: str) -> bool:
     """Return whether the active Triton build has a backend for ``device_type``.
@@ -63,12 +71,18 @@ def triton_backend_supports(device_type: str) -> bool:
     return device_type in getattr(triton_backends, "backends", {})
 
 
+def _default_triton_level(kind: str) -> int:
+    """Return the registered Triton level of ``kind`` for the backend device."""
+    return _DEFAULT_TRITON_LEVELS.get(backend_device_type(), {}).get(kind, 0)
+
+
 def triton_infer_level() -> int:
     """Return the opt-in Triton inference level from ``DP_TRITON_INFER``.
 
     The level is read at module construction time so that it becomes a
     compile-time constant in the traced (``make_fx``) graph. It only takes
     effect during inference.
+    When unset, :func:`register_default_triton_levels` supplies the default.
 
     Levels are cumulative:
 
@@ -116,7 +130,10 @@ def triton_infer_level() -> int:
     ValueError
         If ``DP_TRITON_INFER`` is not an integer in ``{0, 1, 2, 3}``.
     """
-    raw = os.environ.get("DP_TRITON_INFER", "0").strip()
+    raw = os.environ.get("DP_TRITON_INFER")
+    if raw is None:
+        return _default_triton_level("infer")
+    raw = raw.strip()
     try:
         level = int(raw)
     except ValueError:
@@ -142,6 +159,7 @@ def triton_train_level() -> int:
     gate only once it also produces the gradients of every parameter it consumes
     and its backward carries an autograd formula of its own, which the
     second-order force-loss traversal requires.
+    When unset, :func:`register_default_triton_levels` supplies the default.
 
     - ``0`` -- Triton disabled; training uses the dense reference path.
     - ``1`` -- the second-order-complete universal kernels: the block-diagonal
@@ -163,7 +181,10 @@ def triton_train_level() -> int:
     ValueError
         If ``DP_TRITON_TRAIN`` is not an integer in ``{0, 1}``.
     """
-    raw = os.environ.get("DP_TRITON_TRAIN", "0").strip()
+    raw = os.environ.get("DP_TRITON_TRAIN")
+    if raw is None:
+        return _default_triton_level("train")
+    raw = raw.strip()
     try:
         level = int(raw)
     except ValueError:
@@ -175,6 +196,23 @@ def triton_train_level() -> int:
             f"DP_TRITON_TRAIN must be one of {TRITON_TRAIN_LEVELS}, got {level}"
         )
     return level
+
+
+def register_default_triton_levels(
+    device_type: str, *, infer: int = 0, train: int = 0
+) -> None:
+    """Register the zero-environment Triton levels for ``device_type``.
+
+    Raises
+    ------
+    ValueError
+        If ``infer`` or ``train`` is not a supported level.
+    """
+    if infer not in TRITON_INFER_LEVELS:
+        raise ValueError(f"infer must be one of {TRITON_INFER_LEVELS}, got {infer!r}")
+    if train not in TRITON_TRAIN_LEVELS:
+        raise ValueError(f"train must be one of {TRITON_TRAIN_LEVELS}, got {train!r}")
+    _DEFAULT_TRITON_LEVELS[device_type] = {"infer": infer, "train": train}
 
 
 def cuda_train_enabled() -> bool:
