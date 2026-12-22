@@ -82,7 +82,7 @@ class GatedActivation(GatedActivationDP):
         if (
             self._fused_gated_act is not None
             and gate is None
-            and x.is_cuda
+            and x.device.type != "cpu"
             and active_level >= 1
         ):
             n_focus, n_edge = x.shape[0], x.shape[1]

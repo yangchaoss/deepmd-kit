@@ -40,7 +40,7 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
         # (E, D-1, C) tensor that dominates the cost of this module. The fused
         # operator keeps it in registers and reduces through the destination CSR.
         self._cuda_scatter = False
-        # ``None`` keeps the runtime ``zonal_coupling.is_cuda`` dispatch; the
+        # ``None`` keeps the runtime device dispatch; the
         # freeze pins it to the AOTI target because tracing always runs on CPU.
         self._force_fused_scatter: bool | None = None
         if (
@@ -58,12 +58,12 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
 
     def _can_fuse_scatter(self, zonal_coupling: torch.Tensor) -> bool:
         """Return whether the fused scatter serves the runtime or trace target."""
-        target_is_cuda = (
-            zonal_coupling.is_cuda
+        target_is_non_cpu = (
+            zonal_coupling.device.type != "cpu"
             if self._force_fused_scatter is None
             else self._force_fused_scatter
         )
-        return self._cuda_scatter and not self.training and target_is_cuda
+        return self._cuda_scatter and not self.training and target_is_non_cpu
 
     def forward_fused_scatter(
         self,

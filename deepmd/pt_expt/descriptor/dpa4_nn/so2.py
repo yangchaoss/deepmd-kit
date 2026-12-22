@@ -83,7 +83,7 @@ class SO2Linear(SO2LinearDP):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         # Export override for the block-diagonal vs dense matmul branch below.
-        # ``None`` keeps the runtime ``x_flat.is_cuda`` dispatch; the freeze sets
+        # ``None`` keeps the runtime device dispatch; the freeze sets
         # it so the AOTI graph follows the *target* device, not the CPU trace.
         self._force_block_diag_matmul: bool | None = None
 
@@ -417,7 +417,7 @@ class SO2Convolution(SO2ConvolutionDP):
         active_level = _active_triton_level(self)
         if (
             self._segment_softmax_fn is not None
-            and attn_logits.is_cuda
+            and attn_logits.device.type != "cpu"
             and active_level >= 1
         ):
             # The fused operator runs the whole normalization as one
