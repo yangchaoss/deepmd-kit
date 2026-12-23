@@ -106,6 +106,7 @@ __all__ = [
     "dpa4c_graph_compress",
     "dpa4c_graph_compress_energy_force",
     "ef_op_available",
+    "ensure_schemas",
     "ensure_registered",
     "fitting_energy_and_gradient",
     "mega_eligible",
@@ -150,6 +151,7 @@ _LOW_RANK_SLOPE_LENGTH = 1.0
 # Width of the low-rank expansion per channel count, mirroring
 # ``low_rank_basis`` on the device side; absent widths admit none.
 _LOW_RANK_BASIS = {64: 32, 128: 32}
+_schema_library = None
 
 # Mode profiles a folded single-type scan carries, mirroring ``kFoldedModes``
 # on the device side. A descriptor with more modes scans unfolded and never
@@ -186,6 +188,28 @@ def op_available(spin: bool = False) -> bool:
     return operator_available("dpa4c_graph_compress") and operator_available(
         "dpa4c_graph_compress_backward"
     )
+
+
+def ensure_schemas() -> bool:
+    """Define missing DPA4C compression schemas without device kernels."""
+    global _schema_library
+    schemas = (
+        "dpa4c_graph_compress(Tensor edge_vec, Tensor edge_index, Tensor edge_mask, Tensor destination_order, Tensor destination_row_ptr, Tensor atype, Tensor table, Tensor basis_table, Tensor basis_matrix, Tensor pair_film, Tensor pair_mixing, Tensor type_embedding, Tensor readout_matrices, Tensor coupling_meta, Tensor coupling_entry, Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_radius, bool canonical, int lmax, float table_stride, float table_max, float rcut, float eps, float degree_floor, float f_inner, float f_outer) -> (Tensor descriptor, Tensor state)",
+        "dpa4c_graph_compress_backward(Tensor descriptor_gradient, Tensor state, Tensor edge_vec, Tensor edge_index, Tensor edge_mask, Tensor destination_order, Tensor destination_row_ptr, Tensor atype, Tensor table, Tensor basis_table, Tensor basis_matrix, Tensor pair_film, Tensor pair_mixing, Tensor type_embedding, Tensor readout_matrices, Tensor coupling_meta, Tensor coupling_entry, Tensor coupling_value, Tensor output_mean, Tensor output_inv_std, Tensor spin, Tensor spin_pair, Tensor spin_type, Tensor contact_radius, bool canonical, int lmax, float table_stride, float table_max, float rcut, float eps, float degree_floor, float f_inner, float f_outer, Tensor pair_table, Tensor pair_seed) -> (Tensor edge_gradient, Tensor spin_gradient, Tensor edge_spin_gradient, Tensor pair_energy)",
+    )
+    missing = []
+    for schema in schemas:
+        name = schema.split("(", 1)[0]
+        try:
+            torch._C._dispatch_find_schema_or_throw(f"deepmd::{name}", "")
+        except RuntimeError:
+            missing.append(schema)
+    if missing:
+        if _schema_library is None:
+            _schema_library = torch.library.Library("deepmd", "FRAGMENT")
+        for schema in missing:
+            _schema_library.define(schema)
+    return bool(missing)
 
 
 def ef_op_available(spin: bool = False) -> bool:
