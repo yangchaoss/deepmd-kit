@@ -147,7 +147,7 @@ def triton_infer_level() -> int:
     return level
 
 
-TRITON_TRAIN_LEVELS = (0, 1)
+TRITON_TRAIN_LEVELS = (0, 1, 2, 3)
 
 
 def triton_train_level() -> int:
@@ -174,12 +174,12 @@ def triton_train_level() -> int:
     Returns
     -------
     int
-        The configured level in ``{0, 1}``.
+        The configured level in ``{0, 1, 2, 3}``.
 
     Raises
     ------
     ValueError
-        If ``DP_TRITON_TRAIN`` is not an integer in ``{0, 1}``.
+        If ``DP_TRITON_TRAIN`` is not an integer in ``{0, 1, 2, 3}``.
     """
     raw = os.environ.get("DP_TRITON_TRAIN")
     if raw is None:
