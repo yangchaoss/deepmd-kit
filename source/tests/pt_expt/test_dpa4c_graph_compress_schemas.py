@@ -30,5 +30,5 @@ def test_dpa4c_graph_compress_schemas_and_privateuse1_fake_registration(monkeypa
         descriptor, state = torch.ops.deepmd.dpa4c_graph_compress(
             *tensors, False, 2, 0.1, 5.0, 6.0, 1e-6, 1e-8, 0.0, 0.0
         )
-    assert descriptor.shape == (3, 32)
+    assert descriptor.shape == (3, 70)
     assert state.shape[0] == 3
