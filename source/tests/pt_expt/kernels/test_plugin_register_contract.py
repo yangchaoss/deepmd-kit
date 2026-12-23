@@ -107,6 +107,13 @@ def test_register_default_triton_levels_are_overridden_by_env(
     assert kernel_utils.triton_train_level() == 0
 
 
+@pytest.mark.parametrize("level", [2, 3])
+def test_triton_train_accepts_higher_levels(monkeypatch, level) -> None:
+    monkeypatch.setenv("DP_TRITON_TRAIN", str(level))
+
+    assert kernel_utils.triton_train_level() == level
+
+
 def test_explicit_empty_env_still_raises(monkeypatch, fresh_tables) -> None:
     monkeypatch.setenv("DP_TRITON_INFER", "")
     monkeypatch.setenv("DP_TRITON_TRAIN", "")
@@ -122,7 +129,7 @@ def test_explicit_empty_env_still_raises(monkeypatch, fresh_tables) -> None:
 
 @pytest.mark.parametrize(
     ("kwargs", "level"),
-    [({"infer": 9}, "infer"), ({"infer": -1}, "infer"), ({"train": 2}, "train")],
+    [({"infer": 9}, "infer"), ({"infer": -1}, "infer"), ({"train": 4}, "train")],
 )
 def test_register_default_triton_levels_rejects_invalid(
     fresh_tables, kwargs, level
