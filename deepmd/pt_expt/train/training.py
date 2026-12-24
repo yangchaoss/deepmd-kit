@@ -2544,7 +2544,7 @@ class Trainer(AbstractTrainer):
 
         # torch.compile -------------------------------------------------------
         if self.enable_compile:
-            check_compile_torch_version()
+            check_compile_torch_version(minimum_version=(2, 9))
             compile_opts = training_params.get("compile_options", {})
             if compile_opts:
                 log.info("torch.compile options: %s", compile_opts)
