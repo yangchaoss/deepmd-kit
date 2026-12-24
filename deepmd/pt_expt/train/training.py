@@ -2870,18 +2870,25 @@ class Trainer(AbstractTrainer):
             ):
                 input_dict.pop(opt_key)
 
-        # Convert numpy values to torch tensors.
+        # Convert numpy values to torch tensors (cast on CPU and pin for async H2D).
+        use_pinned = DEVICE.type in ("cuda", "musa")
+        np_float_dtype = (
+            np.float32 if GLOBAL_PT_FLOAT_PRECISION == torch.float32 else np.float64
+        )
         for dd in (input_dict, label_dict):
             for key, val in dd.items():
                 if val is None:
                     continue
                 if isinstance(val, np.ndarray):
-                    if np.issubdtype(val.dtype, np.integer):
-                        dd[key] = torch.from_numpy(val).to(DEVICE)
-                    else:
-                        dd[key] = torch.from_numpy(val).to(
-                            dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
-                        )
+                    if not np.issubdtype(val.dtype, np.integer) and val.dtype != np_float_dtype:
+                        val = val.astype(np_float_dtype, copy=False)
+                    t = torch.from_numpy(np.ascontiguousarray(val))
+                    if use_pinned:
+                        try:
+                            t = t.pin_memory()
+                        except Exception:
+                            pass
+                    dd[key] = t.to(DEVICE, non_blocking=use_pinned)
                 elif isinstance(val, (float, np.bool_)):
                     dd[key] = torch.tensor(
                         float(val), dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
