@@ -42,9 +42,10 @@ __all__ = [
 _CLIP_PRECISION_DTYPES = {"float32": torch.float32, "float64": torch.float64}
 
 
-def _clip_accumulation_dtype() -> torch.dtype:
-    """Resolve the diagnostic accumulation dtype; default to native FP64."""
-    precision = os.environ.get("DP_GRADIENT_CLIP_PRECISION", "float64").lower()
+def _clip_accumulation_dtype(device_type: str | None = None) -> torch.dtype:
+    """Resolve the diagnostic accumulation dtype; default to FP32 on MUSA and FP64 elsewhere."""
+    default_prec = "float32" if device_type == "musa" else "float64"
+    precision = os.environ.get("DP_GRADIENT_CLIP_PRECISION", default_prec).lower()
     try:
         return _CLIP_PRECISION_DTYPES[precision]
     except KeyError as err:
@@ -88,11 +89,11 @@ def clip_grad_norm_(
         The global gradient norm before clipping, or a CPU zero when no gradient
         is present.
     """
-    accumulation_dtype = _clip_accumulation_dtype()
     params = [p for p in parameters if p.grad is not None]
     if not params:
-        return torch.zeros((), dtype=accumulation_dtype, device="cpu")
+        return torch.zeros((), dtype=_clip_accumulation_dtype(), device="cpu")
     grads = [p.grad for p in params]
+    accumulation_dtype = _clip_accumulation_dtype(grads[0].device.type)
 
     # === Step 1. Global L2 norm ===
     if stable:

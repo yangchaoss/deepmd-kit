@@ -659,7 +659,28 @@ def _trace_and_compile(
     # then calling _next_safe_prime to find the first prime that doesn't collide
     # with any of them -- catching internal dims like g2_dim/axis_neuron/
     # attn_head without a hardcoded list.  Add the dense-path dims on top.
-    _forbidden = _forbidden_dims_from_model(model, task_buf_vals_trace)
+    if real_inputs is not None:
+        (
+            s_atype,
+            s_n_node,
+            s_n_local,
+            s_edge_index,
+            s_edge_vec,
+            s_edge_mask,
+            s_destination_order,
+            s_destination_row_ptr,
+            s_source_order,
+            s_source_row_ptr,
+            s_fparam,
+            s_aparam,
+            s_charge_spin,
+            s_spin,
+            *s_topology_vals,
+        ) = real_inputs
+        n_topology_vals = len(s_topology_vals)
+        tracing_mode = "real"
+    else:
+        _forbidden = _forbidden_dims_from_model(model, task_buf_vals_trace)
     # Also add the real nloc and nall so trace_nf never aliases them.
     _forbidden.add(int(ext_coord.shape[1]))  # nall
     _forbidden.add(int(ext_atype.shape[1]))  # nall (same tensor, defensive)
@@ -701,7 +722,7 @@ def _trace_and_compile(
 
     traced_lower = make_fx(
         fn,
-        tracing_mode="symbolic",
+        tracing_mode=tracing_mode if real_inputs is not None else "symbolic",
         _allow_non_fake_inputs=True,
         decomposition_table=decomp_table,
     )(
@@ -747,6 +768,23 @@ def _finalize_compiled_lower(
     # left by erase_node(), which can cause segfaults during dynamo re-trace.
     traced_lower = _rebuild_graph_module(traced_lower)
 
+    # On MUSA (PrivateUse1), Inductor codegen is 4-5x slower than executing the
+    # make_fx GraphModule directly (NO_INDUCTOR). Move any CPU-baked tensor
+    # constants onto DEVICE so MUSAGraph capture never sees H2D _to_copy ops.
+    if DEVICE.type == "musa":
+        for attr_name in dir(traced_lower):
+            if attr_name.startswith("_tensor_constant"):
+                val = getattr(traced_lower, attr_name, None)
+                if torch.is_tensor(val) and val.device.type == "cpu":
+                    setattr(traced_lower, attr_name, val.to(DEVICE))
+        try:
+            from deepmd_musa_ext.fx_musa_opt import rewrite_fx_for_musa
+
+            traced_lower = rewrite_fx_for_musa(traced_lower)
+        except ImportError:
+            pass
+        return traced_lower
+
     # This is the common boundary immediately before every pt_expt
     # ``torch.compile`` call. Applying the idempotent process-global patches
     # here leaves eager-only imports untouched while still preceding all
@@ -776,6 +814,8 @@ def _trace_and_compile_graph(
     spin: torch.Tensor | None,
     compile_opts: dict[str, Any] | None = None,
     task_buffers: dict[str, torch.Tensor] | None = None,
+    real_inputs: tuple[Any, ...] | None = None,
+    topology_names: tuple[str, ...] = (),
 ) -> tuple[torch.nn.Module, tuple[str, ...]]:
     """Symbolic-trace ``forward_common_lower_graph`` and inductor-compile it.
 
@@ -860,96 +900,117 @@ def _trace_and_compile_graph(
     # They are chosen as collision-free primes vs every parameter/buffer dim
     # (see _forbidden_dims_from_model) plus charge_spin.
     # ------------------------------------------------------------------
-    _forbidden = _forbidden_dims_from_model(model, task_buf_vals_trace)
-    if charge_spin is not None and charge_spin.shape[-1] > 1:
-        _forbidden.add(int(charge_spin.shape[-1]))
+    if real_inputs is not None:
+        (
+            s_atype,
+            s_n_node,
+            s_n_local,
+            s_edge_index,
+            s_edge_vec,
+            s_edge_mask,
+            s_destination_order,
+            s_destination_row_ptr,
+            s_source_order,
+            s_source_row_ptr,
+            s_fparam,
+            s_aparam,
+            s_charge_spin,
+            s_spin,
+            *s_topology_vals,
+        ) = real_inputs
+        n_topology_vals = len(s_topology_vals)
+        tracing_mode = "real"
+    else:
+        _forbidden = _forbidden_dims_from_model(model, task_buf_vals_trace)
+        if charge_spin is not None and charge_spin.shape[-1] > 1:
+            _forbidden.add(int(charge_spin.shape[-1]))
 
-    trace_nf = _next_safe_prime(5, _forbidden)
-    # nloc such that N = trace_nf * nloc is collision-free (and != trace_nf).
-    nloc_trace = 7
-    while (trace_nf * nloc_trace) in (_forbidden | {trace_nf}):
-        nloc_trace += 1
-    trace_N = trace_nf * nloc_trace
+        trace_nf = _next_safe_prime(5, _forbidden)
+        # nloc such that N = trace_nf * nloc is collision-free (and != trace_nf).
+        nloc_trace = 7
+        while (trace_nf * nloc_trace) in (_forbidden | {trace_nf}):
+            nloc_trace += 1
+        trace_N = trace_nf * nloc_trace
 
-    # The positional input order is shared with .pt2 export (serialization.py).
-    # Training uses the runtime precision, device, and optional-input presence;
-    # its graph builders omit the CSR metadata carried by deployment inputs.
-    from deepmd.pt_expt.utils.serialization import (
-        build_synthetic_graph_inputs,
-        build_synthetic_topologies,
-        check_graph_trace_torch_version,
-        count_synthetic_graph_edges,
-    )
+        # The positional input order is shared with .pt2 export (serialization.py).
+        # Training uses the runtime precision, device, and optional-input presence;
+        # its graph builders omit the CSR metadata carried by deployment inputs.
+        from deepmd.pt_expt.utils.serialization import (
+            build_synthetic_graph_inputs,
+            build_synthetic_topologies,
+            check_graph_trace_torch_version,
+            count_synthetic_graph_edges,
+        )
 
-    check_graph_trace_torch_version(model)
+        check_graph_trace_torch_version(model)
 
-    # Static edge capacity: derived from the ACTUAL edge count of the
-    # synthetic trace system (the carry-all builder is sel-free; a
-    # sel-derived estimate overflows whenever the real degree exceeds sel),
-    # then prime-padded to stay distinct from nf and N.  ``+ 2`` keeps at
-    # least two masked padding rows so the padded-tail branch is traced.
-    # Trace on the MODEL's device, not the global ``DEVICE``: make_fx keeps the
-    # real model parameters (``_allow_non_fake_inputs``), so the synthetic trace
-    # inputs must live where the model does. A CUDA training run keeps the model
-    # on ``DEVICE`` (these match), but callers that trace a CPU-placed model
-    # (e.g. the graph .pt2/export path, which moves the model to CPU to dodge a
-    # CUDA autograd-stream limitation) would otherwise mix a CPU model with
-    # CUDA inputs and fail only on a GPU host.
-    _trace_device = next(model.parameters()).device
-    e_real = count_synthetic_graph_edges(
-        model,
-        nframes=trace_nf,
-        nloc=nloc_trace,
-        dtype=GLOBAL_PT_FLOAT_PRECISION,
-        device=_trace_device,
-    )
-    e_max = _next_safe_prime(e_real + 2, _forbidden | {trace_nf, trace_N})
-    sample = build_synthetic_graph_inputs(
-        model,
-        e_max=e_max,
-        nframes=trace_nf,
-        nloc=nloc_trace,
-        dtype=GLOBAL_PT_FLOAT_PRECISION,
-        device=_trace_device,
-        want_fparam=fparam is not None,
-        want_aparam=aparam is not None,
-        want_charge_spin=charge_spin is not None,
-        want_spin=spin is not None,
-        canonicalize=False,
-    )
-    (
-        s_atype,
-        s_n_node,
-        s_n_local,
-        s_edge_index,
-        s_edge_vec,
-        s_edge_mask,
-        s_destination_order,
-        s_destination_row_ptr,
-        s_source_order,
-        s_source_row_ptr,
-        *s_conditioning,
-    ) = sample
-    # The synthetic native-spin ABI puts spin before the optional conditioning
-    # tensors, while forward_common_lower_graph takes it after them.
-    s_spin = s_conditioning.pop(0) if spin is not None else None
-    s_fparam, s_aparam, s_charge_spin = s_conditioning
-    # The dynamic axes of the topologies take sample lengths distinct from the
-    # other three and from the CSR offsets.
-    s_topologies = build_synthetic_topologies(
-        model,
-        trace_N,
-        _next_safe_prime(
-            e_max + 2, _forbidden | {trace_nf, trace_N, trace_N + 1, e_max}
-        ),
-        dtype=GLOBAL_PT_FLOAT_PRECISION,
-        device=_trace_device,
-        nframes=trace_nf,
-        forbidden=_forbidden | {e_max},
-    )
-    topology_names = tuple(s_topologies)
-    s_topology_vals = flatten_topologies(s_topologies)
-    n_topology_vals = len(s_topology_vals)
+        # Static edge capacity: derived from the ACTUAL edge count of the
+        # synthetic trace system (the carry-all builder is sel-free; a
+        # sel-derived estimate overflows whenever the real degree exceeds sel),
+        # then prime-padded to stay distinct from nf and N.  ``+ 2`` keeps at
+        # least two masked padding rows so the padded-tail branch is traced.
+        # Trace on the MODEL's device, not the global ``DEVICE``: make_fx keeps the
+        # real model parameters (``_allow_non_fake_inputs``), so the synthetic trace
+        # inputs must live where the model does. A CUDA training run keeps the model
+        # on ``DEVICE`` (these match), but callers that trace a CPU-placed model
+        # (e.g. the graph .pt2/export path, which moves the model to CPU to dodge a
+        # CUDA autograd-stream limitation) would otherwise mix a CPU model with
+        # CUDA inputs and fail only on a GPU host.
+        _trace_device = next(model.parameters()).device
+        e_real = count_synthetic_graph_edges(
+            model,
+            nframes=trace_nf,
+            nloc=nloc_trace,
+            dtype=GLOBAL_PT_FLOAT_PRECISION,
+            device=_trace_device,
+        )
+        e_max = _next_safe_prime(e_real + 2, _forbidden | {trace_nf, trace_N})
+        sample = build_synthetic_graph_inputs(
+            model,
+            e_max=e_max,
+            nframes=trace_nf,
+            nloc=nloc_trace,
+            dtype=GLOBAL_PT_FLOAT_PRECISION,
+            device=_trace_device,
+            want_fparam=fparam is not None,
+            want_aparam=aparam is not None,
+            want_charge_spin=charge_spin is not None,
+            want_spin=spin is not None,
+            canonicalize=False,
+        )
+        (
+            s_atype,
+            s_n_node,
+            s_n_local,
+            s_edge_index,
+            s_edge_vec,
+            s_edge_mask,
+            s_destination_order,
+            s_destination_row_ptr,
+            s_source_order,
+            s_source_row_ptr,
+            *s_conditioning,
+        ) = sample
+        # The synthetic native-spin ABI puts spin before the optional conditioning
+        # tensors, while forward_common_lower_graph takes it after them.
+        s_spin = s_conditioning.pop(0) if spin is not None else None
+        s_fparam, s_aparam, s_charge_spin = s_conditioning
+        # The dynamic axes of the topologies take sample lengths distinct from the
+        # other three and from the CSR offsets.
+        s_topologies = build_synthetic_topologies(
+            model,
+            trace_N,
+            _next_safe_prime(
+                e_max + 2, _forbidden | {trace_nf, trace_N, trace_N + 1, e_max}
+            ),
+            dtype=GLOBAL_PT_FLOAT_PRECISION,
+            device=_trace_device,
+            nframes=trace_nf,
+            forbidden=_forbidden | {e_max},
+        )
+        topology_names = tuple(s_topologies)
+        s_topology_vals = flatten_topologies(s_topologies)
+        n_topology_vals = len(s_topology_vals)
 
     def fn(
         atype: torch.Tensor,
@@ -1032,7 +1093,7 @@ def _trace_and_compile_graph(
 
     traced_lower = make_fx(
         fn,
-        tracing_mode="symbolic",
+        tracing_mode=tracing_mode if real_inputs is not None else "symbolic",
         _allow_non_fake_inputs=True,
         decomposition_table=decomp_table,
     )(
@@ -1108,6 +1169,7 @@ class _CompiledModel(torch.nn.Module):
         # duplicates of the real weights) into every checkpoint, once per
         # compiled mode.  Keyed by the ``self.training`` flag they serve.
         self._compiled_lower_by_mode: dict[bool, torch.nn.Module] = {}
+        self._compiled_lower_by_shape: dict[tuple[Any, ...], torch.nn.Module] = {}
         # ``(attributes, start time)`` of a graph whose Inductor compile the
         # next call will trigger; see :meth:`_report_pending_compile`.
         self._pending_compile: tuple[str, float] | None = None
@@ -1725,25 +1787,6 @@ class _CompiledModel(torch.nn.Module):
             pair_excl=pair_excl,
         )
 
-        # Lazy compile of the GRAPH lower (cached per structure key and mode).
-        compiled_lower = self._compiled_lower_by_mode.get(self.training)
-        if compiled_lower is None:
-            compiled_lower, buf_order = self._compiled_lower_for(
-                "neighbor-graph",
-                lambda: _trace_and_compile_graph(
-                    _model,
-                    fparam,
-                    aparam,
-                    charge_spin,
-                    spin,
-                    task_buffers=self._task_buffers,
-                    compile_opts=self._compile_opts,
-                ),
-            )
-            self._compiled_lower_by_mode[self.training] = compiled_lower
-            self._task_buf_order = buf_order
-            self._task_buf_args = None
-
         # Feed a detached, grad-enabled edge_vec leaf: the traced graph's internal
         # ``edge_vec.detach()`` is stripped by ``_strip_saved_tensor_detach`` (as
         # for the dense ext_coord leaf), so the force backward roots at this input.
@@ -1755,6 +1798,70 @@ class _CompiledModel(torch.nn.Module):
         # The topologies enter as their fields, the geometry of every one a
         # further leaf.
         topology_vals = flatten_topologies(releaf_topologies(topologies))
+
+        # Lazy compile of the GRAPH lower (cached per structure key and mode,
+        # or per real shape on MUSA where tracing_mode="real" + NO_INDUCTOR is used).
+        if DEVICE.type == "musa":
+            shape_key = (
+                self.training,
+                int(ng.n_node.shape[0]),
+                int(atype_flat.shape[0]),
+                int(ng.edge_vec.shape[0]),
+            )
+            compiled_lower = self._compiled_lower_by_shape.get(shape_key)
+            if compiled_lower is None:
+                real_inputs = (
+                    atype_flat,
+                    ng.n_node,
+                    ng.n_node,
+                    ng.edge_index,
+                    edge_vec,
+                    ng.edge_mask,
+                    ng.destination_order,
+                    ng.destination_row_ptr,
+                    ng.source_order,
+                    ng.source_row_ptr,
+                    fparam,
+                    aparam,
+                    charge_spin,
+                    spin,
+                    *topology_vals,
+                )
+                compiled_lower, buf_order = self._compiled_lower_for(
+                    "neighbor-graph",
+                    lambda: _trace_and_compile_graph(
+                        _model,
+                        fparam,
+                        aparam,
+                        charge_spin,
+                        spin,
+                        task_buffers=self._task_buffers,
+                        compile_opts=self._compile_opts,
+                        real_inputs=real_inputs,
+                        topology_names=tuple(topologies),
+                    ),
+                )
+                self._compiled_lower_by_shape[shape_key] = compiled_lower
+                self._task_buf_order = buf_order
+                self._task_buf_args = None
+        else:
+            compiled_lower = self._compiled_lower_by_mode.get(self.training)
+            if compiled_lower is None:
+                compiled_lower, buf_order = self._compiled_lower_for(
+                    "neighbor-graph",
+                    lambda: _trace_and_compile_graph(
+                        _model,
+                        fparam,
+                        aparam,
+                        charge_spin,
+                        spin,
+                        task_buffers=self._task_buffers,
+                        compile_opts=self._compile_opts,
+                    ),
+                )
+                self._compiled_lower_by_mode[self.training] = compiled_lower
+                self._task_buf_order = buf_order
+                self._task_buf_args = None
 
         if self._task_buf_order:
             task_buf_vals: tuple = self._task_buffer_args()
@@ -3607,6 +3714,60 @@ class Trainer(AbstractTrainer):
 
         cur_lr_sched = self.scheduler.get_last_lr()[0]
         if engine_result is None:
+            _model_m = self.wrapper.model[task_key]
+            _use_musa_graph = (
+                DEVICE.type == "musa"
+                and isinstance(_model_m, _CompiledModel)
+                and input_dict.get("n_node") is None
+                and model_uses_graph_lower(_model_m.original_model)
+            )
+            if _use_musa_graph:
+                from deepmd.pt_expt.train.musa_graph_step import (
+                    MusaGraphStepRunner,
+                    get_global_musa_stream,
+                )
+
+                runner = getattr(self, "_musa_graph_runner", None)
+                if runner is None:
+                    runner = MusaGraphStepRunner(_trace_and_compile_graph)
+                    self._musa_graph_runner = runner
+                with torch.musa.stream(get_global_musa_stream()):
+                    loss, more_loss = runner.run_step(
+                        self.wrapper,
+                        task_key,
+                        input_dict,
+                        label_dict,
+                        cur_lr_sched,
+                    )
+                    if self.gradient_max_norm > 0.0:
+                        self.nonfinite_grad_guard.update(
+                            clip_grad_norm_(
+                                self.wrapper.parameters(),
+                                self.gradient_max_norm,
+                                stable=not self.sharding.shards_parameters,
+                            )
+                        )
+                    self._optimizer_step()
+                    if self.model_ema is not None:
+                        self.model_ema.update(self.model)
+                return TrainStepResult(
+                    task_key=task_key,
+                    step=step,
+                    train_results=(
+                        {
+                            key: value.detach() if torch.is_tensor(value) else value
+                            for key, value in more_loss.items()
+                            if "l2_" not in key
+                        }
+                        if self.metric_accumulator is not None
+                        else {}
+                    ),
+                    payload={
+                        "loss": loss,
+                        "more_loss": more_loss,
+                        "cur_lr_sched": cur_lr_sched,
+                    },
+                )
             _model_pred, loss, more_loss = self.wrapper(
                 **input_dict,
                 cur_lr=cur_lr_sched,

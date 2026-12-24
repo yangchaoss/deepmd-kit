@@ -234,7 +234,7 @@ _GradientSignature = tuple[int, ...]
 class _CudaGraphStep:
     """Captured optimizer step for one gradient-owner signature."""
 
-    graph: torch.cuda.CUDAGraph
+    graph: Any
     static_grads: tuple[torch.Tensor, ...]
 
 
@@ -324,7 +324,7 @@ if TRITON_AVAILABLE:
         grid = lambda META: (  # noqa: E731
             triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(M, META["BLOCK_SIZE_M"]),
         )
-        with torch.cuda.device(d_in.device.index):
+        with torch.get_device_module(d_in.device.type).device(d_in.device.index):
             _mmt_kernel[grid](
                 d_in,
                 d_out,
@@ -1046,7 +1046,7 @@ class HybridMuonOptimizer(Optimizer):
         self._graph_params: tuple[torch.Tensor, ...] = ()
         self._static_grad_buffers: list[torch.Tensor | None] = []
         self._graph_pool: Any | None = None
-        self._graph_capture_stream: torch.cuda.Stream | None = None
+        self._graph_capture_stream: Any = None
         self._adam_ones: dict[torch.device, torch.Tensor] = {}
         self._adam_param_indices: frozenset[int] = frozenset()
         self._adam_signature: _GradientSignature | None = None
@@ -1952,8 +1952,8 @@ class HybridMuonOptimizer(Optimizer):
         return loss
 
     def _graph_supported(self, device: torch.device) -> bool:
-        """Whether the whole-step CUDA graph serves this configuration."""
-        if not self._graph_enabled or device.type != "cuda":
+        """Whether the whole-step CUDA/MUSA graph serves this configuration."""
+        if not self._graph_enabled or device.type not in ("cuda", "musa"):
             return False
         for group in self.param_groups:
             for p in group["params"]:
@@ -2147,17 +2147,18 @@ class HybridMuonOptimizer(Optimizer):
         static_grads_tuple = tuple(static_grads)
         torch._foreach_copy_(static_grads_tuple, grads)
 
-        with torch.cuda.device(device):
+        dev_mod = torch.get_device_module(device.type)
+        with dev_mod.device(device):
             if self._graph_pool is None:
-                self._graph_pool = torch.cuda.graph_pool_handle()
-                self._graph_capture_stream = torch.cuda.Stream(device=device)
+                self._graph_pool = dev_mod.graph_pool_handle()
+                self._graph_capture_stream = dev_mod.Stream(device=device)
             if self._graph_capture_stream is None:
                 raise RuntimeError(
-                    "HybridMuon CUDA graph capture stream is not initialized"
+                    "HybridMuon CUDA/MUSA graph capture stream is not initialized"
                 )
-            torch.cuda.synchronize(device)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(
+            dev_mod.synchronize(device)
+            graph = dev_mod.MUSAGraph() if device.type == "musa" else dev_mod.CUDAGraph()
+            with dev_mod.graph(
                 graph,
                 pool=self._graph_pool,
                 stream=self._graph_capture_stream,
