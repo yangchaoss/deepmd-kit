@@ -1499,6 +1499,27 @@ def dpa4_flash_atten(
     n_head: int,
 ) -> Tensor:
     ensure_registered()
+    if wigner_dt.dim() == 3:
+        parts = [
+            torch.cat(
+                [wigner_dt[:, l * l : (l + 1) * (l + 1), l * l + l] for l in range(int(lmax) + 1)],
+                dim=1,
+            )
+        ]
+        if int(lmax) >= 1:
+            parts.append(
+                torch.cat(
+                    [wigner_dt[:, l * l : (l + 1) * (l + 1), l * l + l - 1] for l in range(1, int(lmax) + 1)],
+                    dim=1,
+                )
+            )
+            parts.append(
+                torch.cat(
+                    [wigner_dt[:, l * l : (l + 1) * (l + 1), l * l + l + 1] for l in range(1, int(lmax) + 1)],
+                    dim=1,
+                )
+            )
+        wigner_dt = torch.cat(parts, dim=1)
     return torch.ops.deepmd.dpa4_flash_atten_fwd(
         x_local, wigner_dt, rescale, alpha, order, row_ptr, dst, int(lmax), int(n_head)
     )
