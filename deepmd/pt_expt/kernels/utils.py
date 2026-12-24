@@ -25,6 +25,12 @@ from __future__ import (
 )
 
 import os
+from collections.abc import (
+    Callable,
+)
+from typing import (
+    Any,
+)
 
 import torch
 
@@ -39,6 +45,15 @@ _DISPATCH_KEYS = {"cuda": "CUDA", "cpu": "CPU"}
 
 # Hardware-default Triton levels per device type, set by a device plugin.
 _DEFAULT_TRITON_LEVELS: dict[str, dict[str, int]] = {}
+
+NATIVE_INFER_LEVELS = (0, 1, 2)
+NATIVE_TRAIN_LEVELS = (0, 1)
+
+# Hardware-default native operator levels per device type, set by a device plugin.
+_DEFAULT_NATIVE_LEVELS: dict[str, dict[str, int]] = {}
+
+# Per-device native operator eligibility predicates, set by a device plugin.
+_NATIVE_OP_POLICIES: dict[str, Callable[..., bool]] = {}
 
 
 def register_dispatch_key(device_type: str, dispatch_key: str) -> None:
@@ -213,6 +228,86 @@ def register_default_triton_levels(
     if train not in TRITON_TRAIN_LEVELS:
         raise ValueError(f"train must be one of {TRITON_TRAIN_LEVELS}, got {train!r}")
     _DEFAULT_TRITON_LEVELS[device_type] = {"infer": infer, "train": train}
+
+
+def _default_native_level(kind: str) -> int:
+    """Return the registered native level of ``kind`` for the backend device."""
+    return _DEFAULT_NATIVE_LEVELS.get(backend_device_type(), {}).get(kind, 0)
+
+
+def register_default_native_levels(
+    device_type: str, infer: int = 1, train: int = 1
+) -> None:
+    """Register the zero-environment native operator levels for ``device_type``.
+
+    Raises
+    ------
+    ValueError
+        If ``infer`` or ``train`` is not a supported level.
+    """
+    if infer not in NATIVE_INFER_LEVELS:
+        raise ValueError(f"infer must be one of {NATIVE_INFER_LEVELS}, got {infer!r}")
+    if train not in NATIVE_TRAIN_LEVELS:
+        raise ValueError(f"train must be one of {NATIVE_TRAIN_LEVELS}, got {train!r}")
+    _DEFAULT_NATIVE_LEVELS[device_type] = {"infer": infer, "train": train}
+
+
+def native_infer_level() -> int:
+    """Return the opt-in native operator inference level from ``DP_NATIVE_INFER``.
+
+    When unset, :func:`register_default_native_levels` supplies the default.
+
+    Returns
+    -------
+    int
+        The configured level in ``{0, 1, 2}``.
+
+    Raises
+    ------
+    ValueError
+        If ``DP_NATIVE_INFER`` is not an integer in ``{0, 1, 2}``.
+    """
+    raw = os.environ.get("DP_NATIVE_INFER")
+    if raw is None:
+        return _default_native_level("infer")
+    raw = raw.strip()
+    try:
+        level = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"DP_NATIVE_INFER must be an integer in {NATIVE_INFER_LEVELS}, got {raw!r}"
+        ) from None
+    if level not in NATIVE_INFER_LEVELS:
+        raise ValueError(
+            f"DP_NATIVE_INFER must be one of {NATIVE_INFER_LEVELS}, got {level}"
+        )
+    return level
+
+
+def native_train_enabled() -> bool:
+    """Return whether ``DP_NATIVE_TRAIN`` selects the native training operators.
+
+    When unset, :func:`register_default_native_levels` supplies the default.
+    """
+    raw = os.environ.get("DP_NATIVE_TRAIN")
+    if raw is None:
+        return bool(_default_native_level("train"))
+    return raw.strip().lower() in _INFER_TRUE
+
+
+def register_native_op_policy(
+    device_type: str, predicate_fn: Callable[..., bool]
+) -> None:
+    """Register an operator eligibility predicate for ``device_type``."""
+    _NATIVE_OP_POLICIES[device_type] = predicate_fn
+
+
+def native_op_allowed(device_type: str, op_name: str, **kwargs: Any) -> bool:
+    """Return whether ``op_name`` is allowed on ``device_type`` for ``kwargs``."""
+    pred = _NATIVE_OP_POLICIES.get(device_type)
+    if pred is None:
+        return True
+    return bool(pred(op_name, **kwargs))
 
 
 def cuda_train_enabled() -> bool:

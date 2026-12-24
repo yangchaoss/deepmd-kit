@@ -21,7 +21,11 @@ from deepmd.pt_expt.common import (
     torch_module,
 )
 from deepmd.pt_expt.kernels.utils import (
+    backend_device_type,
     cuda_infer_level,
+    native_infer_level,
+    native_op_allowed,
+    operator_available,
 )
 
 from .edge_cache import (
@@ -40,6 +44,7 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
         # (E, D-1, C) tensor that dominates the cost of this module. The fused
         # operator keeps it in registers and reduces through the destination CSR.
         self._cuda_scatter = False
+        self._native_scatter = False
         # ``None`` keeps the runtime device dispatch; the
         # freeze pins it to the AOTI target because tracing always runs on CPU.
         self._force_fused_scatter: bool | None = None
@@ -55,6 +60,21 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
             self._cuda_scatter = op_available() and supported(
                 self.lmax, self.ebed_dim - 1, self.channels
             )
+        dev = backend_device_type()
+        if (
+            not self._cuda_scatter
+            and native_infer_level() >= 1
+            and get_xp_precision(torch, self.precision) is torch.float32
+            and operator_available("dpa4_zonal_scatter")
+            and native_op_allowed(
+                dev,
+                "dpa4_zonal_scatter",
+                lmax=self.lmax,
+                n_row=self.ebed_dim - 1,
+                channels=self.channels,
+            )
+        ):
+            self._native_scatter = True
 
     def _can_fuse_scatter(self, zonal_coupling: torch.Tensor) -> bool:
         """Return whether the fused scatter serves the runtime or trace target."""
@@ -63,7 +83,11 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
             if self._force_fused_scatter is None
             else self._force_fused_scatter
         )
-        return self._cuda_scatter and not self.training and target_is_non_cpu
+        return (
+            (self._cuda_scatter or self._native_scatter)
+            and not self.training
+            and target_is_non_cpu
+        )
 
     def forward_fused_scatter(
         self,
@@ -93,9 +117,14 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
         torch.Tensor
             Initial features to add with shape (N, D, C), with l=0 zero.
         """
-        from deepmd.pt_expt.kernels.cuda.dpa4.zonal_scatter import (
-            zonal_scatter,
-        )
+        if self._native_scatter and not self._cuda_scatter:
+            from deepmd.pt_expt.kernels.dpa4_native import (
+                dpa4_zonal_scatter as scatter_fn,
+            )
+        else:
+            from deepmd.pt_expt.kernels.cuda.dpa4.zonal_scatter import (
+                zonal_scatter as scatter_fn,
+            )
 
         # === Step 1. Destination CSR, shared with every other edge consumer ===
         order, row_ptr = cached_edge_csr(edge_cache, "dst", n_nodes)
@@ -105,7 +134,7 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
         # scalar row and the degree scaling cost no extra pass. The scaling is
         # differentiated: the smooth degree is a sum over the cutoff envelope
         # and carries a gradient back to the geometry.
-        return zonal_scatter(
+        return scatter_fn(
             zonal_coupling.contiguous(),
             radial_feat.contiguous(),
             edge_cache.dst,

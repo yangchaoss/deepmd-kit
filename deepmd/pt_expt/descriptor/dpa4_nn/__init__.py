@@ -29,6 +29,7 @@ from . import (  # noqa: F401
     edge_cache,
     embedding,
     grid_net,
+    norm,
     radial,
     so2,
     wignerd,

@@ -36,8 +36,13 @@ from deepmd.pt_expt.common import (
     torch_module,
 )
 from deepmd.pt_expt.kernels.utils import (
+    backend_device_type,
     cuda_infer_level,
     cuda_train_enabled,
+    native_infer_level,
+    native_op_allowed,
+    native_train_enabled,
+    operator_available,
     triton_infer_level,
     triton_train_level,
     use_cute_infer,
@@ -254,6 +259,9 @@ class SO2Convolution(SO2ConvolutionDP):
         # training (analytic backward and second order), so it is bound
         # whenever either gate asks for level 1 and ``_flash_atten_trains``
         # marks it as training-capable for the dpmodel dispatch.
+        self._native_infer = native_infer_level() >= 1
+        self._native_train = native_train_enabled()
+        dev = backend_device_type()
         if self._flash_atten_layout_ok and self.use_cutile_infer:
             from deepmd.pt_expt.kernels.cutile.sezm.flash_atten import (
                 flash_atten_aggregate,
@@ -269,6 +277,25 @@ class SO2Convolution(SO2ConvolutionDP):
 
             self._flash_atten_fn = flash_atten_aggregate
             self._flash_atten_trains = self.triton_train_level >= 1
+        elif (
+            self._flash_atten_layout_ok
+            and (self._native_infer or self._native_train)
+            and operator_available("dpa4_flash_atten_fwd")
+            and native_op_allowed(
+                dev,
+                "dpa4_flash_atten",
+                lmax=self.lmax,
+                n_head=self.n_atten_head,
+                n_focus=self.n_focus,
+                hidden_channels=self.hidden_channels,
+            )
+        ):
+            from deepmd.pt_expt.kernels.dpa4_native import (
+                dpa4_flash_atten,
+            )
+
+            self._flash_atten_fn = dpa4_flash_atten
+            self._flash_atten_trains = self._native_train
 
         # === Step 13. Optional fused Triton SO(2) value-path operators ===
         # Fuses rotate-to-local, the radial degree mixing, the gated mixing
@@ -366,6 +393,27 @@ class SO2Convolution(SO2ConvolutionDP):
             )
 
             self._cuda_value_train = make_cuda_so2_value(self)
+        elif (
+            self._native_train
+            and operator_available("sezm_so2_value_fwd")
+            and native_op_allowed(
+                dev,
+                "sezm_so2_value",
+                lmax=self.lmax,
+                n_focus=self.n_focus,
+                hidden_channels=self.hidden_channels,
+                rank=self.radial_degree_mixer.rank,
+            )
+        ):
+            from deepmd.pt_expt.kernels.cuda.dpa4.so2_conv_train import (
+                make_cuda_so2_value,
+            )
+            from deepmd.pt_expt.kernels.dpa4_native import (
+                ensure_registered,
+            )
+
+            ensure_registered()
+            self._cuda_value_train = make_cuda_so2_value(self)
 
         # === Step 18. Optional fused destination-segmented attention softmax ===
         # One CSR-segmented operator per direction replaces the
@@ -375,6 +423,7 @@ class SO2Convolution(SO2ConvolutionDP):
         # the chain into materialized surfaces and serialized scatters. fp64
         # compute keeps the reference path.
         self._segment_softmax_fn = None
+        self._segment_softmax_native = False
         if (
             max(self.triton_infer_level, self.triton_train_level) >= 1
             and self.compute_precision == "float32"
@@ -387,6 +436,23 @@ class SO2Convolution(SO2ConvolutionDP):
 
             if SEGMENT_SOFTMAX_TRITON_AVAILABLE:
                 self._segment_softmax_fn = segment_softmax
+        if (
+            self._segment_softmax_fn is None
+            and (self._native_infer or self._native_train)
+            and self.compute_precision == "float32"
+            and operator_available("dpa4_segment_softmax_fwd")
+            and native_op_allowed(
+                dev,
+                "dpa4_segment_softmax",
+                n_channel=self.attn_n_focus * self.n_atten_head,
+            )
+        ):
+            from deepmd.pt_expt.kernels.dpa4_native import (
+                dpa4_segment_softmax,
+            )
+
+            self._segment_softmax_fn = dpa4_segment_softmax
+            self._segment_softmax_native = True
 
     def _rotate_mix(
         self,
@@ -414,11 +480,14 @@ class SO2Convolution(SO2ConvolutionDP):
         edge_cache: EdgeCache,
         n_nodes: int,
     ) -> torch.Tensor:
-        active_level = _active_triton_level(self)
+        if self._segment_softmax_native:
+            softmax_active = self._native_train if self.training else self._native_infer
+        else:
+            softmax_active = _active_triton_level(self) >= 1
         if (
             self._segment_softmax_fn is not None
             and attn_logits.device.type != "cpu"
-            and active_level >= 1
+            and softmax_active
         ):
             # The fused operator runs the whole normalization as one
             # CSR-segmented kernel per direction (forward, backward, second
