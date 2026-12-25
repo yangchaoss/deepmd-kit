@@ -195,6 +195,45 @@ def _project_pair(
     return to_grid(left), to_grid(right)
 
 
+def _project_and_mul_pair(
+    left: Any,
+    right: Any,
+    *,
+    to_grid: Callable[[Any], Any],
+    project_pair: Callable[[Any, Any], tuple[Any, Any]] | None,
+) -> Any:
+    """Project two operands to the grid and multiply them, fusing on MUSA."""
+    if (
+        project_pair is not None
+        and getattr(getattr(left, "device", None), "type", None) == "musa"
+        and hasattr(project_pair, "__self__")
+        and hasattr(project_pair.__self__, "n_frames")
+    ):
+        try:
+            from deepmd_musa_ext.triton_swiglu import triton_pair_mul
+
+            xp = array_api_compat.array_namespace(left, right)
+            n_frames = int(project_pair.__self__.n_frames)
+            n_batch, coeff_dim, n_focus, n_channels = left.shape
+            frame_shape = (n_batch, coeff_dim, n_focus, n_frames, n_channels // n_frames)
+            pair = xp.reshape(
+                xp.concat(
+                    [xp.reshape(left, frame_shape), xp.reshape(right, frame_shape)],
+                    axis=-1,
+                ),
+                (n_batch, coeff_dim, n_focus, 2 * n_channels),
+            )
+            pair_grid = to_grid(pair)
+            if pair_grid.shape[-1] >= 16 and pair_grid.shape[-1] % 2 == 0:
+                return triton_pair_mul(pair_grid)
+        except Exception:
+            pass
+    left_grid, right_grid = _project_pair(
+        left, right, to_grid=to_grid, project_pair=project_pair
+    )
+    return left_grid * right_grid
+
+
 class GridProduct(NativeOP):
     """Parameter-free quadratic grid product ``u(g) * v(g)``."""
 
@@ -236,13 +275,11 @@ class GridProduct(NativeOP):
         fused = pair_grid(left, right) if pair_grid is not None else None
         if fused is not None:
             return fused
-        left_grid, right_grid = _project_pair(
-            left,
-            right,
-            to_grid=to_grid,
-            project_pair=project_pair,
+        return from_grid(
+            _project_and_mul_pair(
+                left, right, to_grid=to_grid, project_pair=project_pair
+            )
         )
-        return from_grid(left_grid * right_grid)
 
 
 class GridMLP(NativeOP):
@@ -341,13 +378,11 @@ class GridMLP(NativeOP):
         else:
             coeff = pair_grid(left, right) if pair_grid is not None else None
             if coeff is None:
-                left_grid, right_grid = _project_pair(
-                    left,
-                    right,
-                    to_grid=to_grid,
-                    project_pair=project_pair,
+                coeff = from_grid(
+                    _project_and_mul_pair(
+                        left, right, to_grid=to_grid, project_pair=project_pair
+                    )
                 )
-                coeff = from_grid(left_grid * right_grid)
         if scalar_product is not None:
             return self.out_proj(coeff)
         return _project_frames(coeff, self.out_proj, self.n_frames)
@@ -545,22 +580,29 @@ class GridBranch(NativeOP):
                 else None
             )
         if coeff is None:
-            left_grid, right_grid = _project_pair(
-                left,
-                right,
-                to_grid=to_grid,
-                project_pair=project_pair,
-            )
-            value = left_grid * right_grid  # (N, G, F, N_branches * C)
-            n_batch, n_grid, n_focus, _ = value.shape
-            value = xp.reshape(
-                value, (n_batch, n_grid, n_focus, self.n_branches, self.channels)
-            )
-            router = self.router(scalar_pair)
-            router = xp.exp(router - xp.max(router, axis=-1, keepdims=True))
-            router = router / xp.sum(router, axis=-1, keepdims=True)
-            out = xp.sum(value * router[:, None, :, :, None], axis=3)  # (N, G, F, C)
-            coeff = from_grid(out)
+            if self.n_branches == 1:
+                coeff = from_grid(
+                    _project_and_mul_pair(
+                        left, right, to_grid=to_grid, project_pair=project_pair
+                    )
+                )
+            else:
+                left_grid, right_grid = _project_pair(
+                    left,
+                    right,
+                    to_grid=to_grid,
+                    project_pair=project_pair,
+                )
+                value = left_grid * right_grid  # (N, G, F, N_branches * C)
+                n_batch, n_grid, n_focus, _ = value.shape
+                value = xp.reshape(
+                    value, (n_batch, n_grid, n_focus, self.n_branches, self.channels)
+                )
+                router = self.router(scalar_pair)
+                router = xp.exp(router - xp.max(router, axis=-1, keepdims=True))
+                router = router / xp.sum(router, axis=-1, keepdims=True)
+                out = xp.sum(value * router[:, None, :, :, None], axis=3)  # (N, G, F, C)
+                coeff = from_grid(out)
 
         # === Step 3. Project back to coefficients and mix output channels ===
         if scalar_product is not None:

@@ -937,12 +937,18 @@ def _zonal_scatter_bwd_backward(
                 ),
             )
     g_zonal2: Tensor | None = None
-    if h_radial is not None and ctx.needs_input_grad[1]:
+    g_radial2: Tensor | None = None
+    need_z2 = h_radial is not None and ctx.needs_input_grad[1]
+    need_r2 = h_zonal is not None and ctx.needs_input_grad[2]
+    if need_z2 and need_r2:
+        g_zonal2, g_radial2 = torch.ops.deepmd.dpa4_zonal_scatter_backward(
+            grad_out, h_zonal.contiguous(), h_radial.contiguous(), dst, node_scale
+        )
+    elif need_z2:
         g_zonal2, _ = torch.ops.deepmd.dpa4_zonal_scatter_backward(
             grad_out, zonal, h_radial.contiguous(), dst, node_scale
         )
-    g_radial2: Tensor | None = None
-    if h_zonal is not None and ctx.needs_input_grad[2]:
+    elif need_r2:
         _, g_radial2 = torch.ops.deepmd.dpa4_zonal_scatter_backward(
             grad_out, h_zonal.contiguous(), radial, dst, node_scale
         )
@@ -1191,7 +1197,7 @@ def _segment_softmax_backward(
     glogit, genv, gnull = torch.ops.deepmd.dpa4_segment_softmax_bwd(
         galpha.contiguous(), logits, edge_env, null_logit, alpha, alpha_null, order, row_ptr
     )
-    return glogit, genv, gnull.sum(dim=0), None, None, None
+    return glogit, genv, (gnull.sum(dim=0) if gnull.ndim > 1 else gnull), None, None, None
 
 
 def _segment_softmax_bwd_setup(
@@ -1227,7 +1233,7 @@ def _segment_softmax_bwd_backward(
         dgalpha if ctx.needs_input_grad[0] else None,
         dlogit if ctx.needs_input_grad[1] else None,
         denv if ctx.needs_input_grad[2] else None,
-        dnull.sum(dim=0) if ctx.needs_input_grad[3] else None,
+        (dnull.sum(dim=0) if dnull.ndim > 1 else dnull) if ctx.needs_input_grad[3] else None,
         None,
         None,
         None,

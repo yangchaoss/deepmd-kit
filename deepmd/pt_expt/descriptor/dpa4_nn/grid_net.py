@@ -128,3 +128,36 @@ class SO3GridNet(SO3GridNetDP):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         _bind_grid_pair(self)
+
+    def _apply_scalar_path(
+        self,
+        coeff: Any,
+        scalar_pair: Any,
+        *,
+        compact_scalar: bool,
+    ) -> Any:
+        if (
+            not compact_scalar
+            and torch.is_tensor(coeff)
+            and coeff.device.type == "musa"
+            and coeff.dtype == torch.float32
+            and coeff.shape[2] == 1
+        ):
+            try:
+                from deepmd_musa_ext.triton_scalar_path import fused_scalar_path
+
+                scalar_out = self.scalar_act(scalar_pair)
+                scalar_gate = torch.sigmoid(self.scalar_gate(scalar_pair))
+                return fused_scalar_path(
+                    coeff,
+                    scalar_gate,
+                    scalar_out,
+                    self.n_frames,
+                    self.channels,
+                    self.frame_zero_index,
+                )
+            except ImportError:
+                pass
+        return super()._apply_scalar_path(
+            coeff, scalar_pair, compact_scalar=compact_scalar
+        )

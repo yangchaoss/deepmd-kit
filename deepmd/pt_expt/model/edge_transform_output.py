@@ -310,6 +310,48 @@ def edge_energy_deriv(
         n_cap = node_capacity if node_capacity is not None else force.shape[0]
         frame_id = frame_id_from_n_node(n_node, n_cap)
         virial = segment_sum(atom_virial, frame_id, n_node.shape[0])
+    elif g_e.device.type == "musa" and (
+        (destination_order is not None or destination_sorted)
+        and destination_row_ptr is not None
+    ):
+        from deepmd_musa_ext.triton_scatter import csr_segment_sum
+
+        class _CsrSegSumFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, order, row_ptr, endpoint, n_nodes: int):
+                ctx.save_for_backward(endpoint)
+                return csr_segment_sum(x, order, row_ptr, n_nodes)
+
+            @staticmethod
+            def backward(ctx, grad_out):
+                (endpoint,) = ctx.saved_tensors
+                return grad_out.index_select(0, endpoint), None, None, None, None
+
+        n_cap = node_capacity if node_capacity is not None else int(n_node.sum())
+        nf = n_node.shape[0]
+        g = g_e * edge_mask[:, None].to(g_e.dtype)
+        src = edge_index[0] % n_cap
+        dst = edge_index[1] % n_cap
+        dst_order = (
+            torch.arange(g.shape[0], device=g.device, dtype=torch.int64)
+            if destination_sorted and destination_order is None
+            else destination_order
+        )
+        sum_dst = _CsrSegSumFn.apply(g, dst_order, destination_row_ptr, dst, n_cap)
+        if has_csr:
+            sum_src = _CsrSegSumFn.apply(g, source_order, source_row_ptr, src, n_cap)
+        else:
+            sum_src = segment_sum(g, src, n_cap)
+        force = sum_dst - sum_src
+        w_edge = -(g[:, :, None] * edge_vec[:, None, :])
+        if has_csr:
+            atom_virial = _CsrSegSumFn.apply(
+                w_edge, source_order, source_row_ptr, src, n_cap
+            )
+        else:
+            atom_virial = segment_sum(w_edge, src, n_cap)
+        node_frame = frame_id_from_n_node(n_node, n_total=n_cap)
+        virial = segment_sum(atom_virial, node_frame, nf)
     else:
         force, atom_virial, virial = edge_force_virial(
             g_e, edge_vec, edge_index, edge_mask, n_node, node_capacity=node_capacity

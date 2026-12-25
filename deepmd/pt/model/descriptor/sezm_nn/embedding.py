@@ -685,12 +685,30 @@ class EnvironmentInitialEmbedding(nn.Module):
         g = self.g_layer2(self.g_layer1(g_input))  # (E, embed_dim)
 
         # === Step 3. Aggregate outer product by destination node ===
-        # outer = r_tilde[:, :, None] * g[:, None, :]  # (E, coord_dim, embed_dim)
-        outer = torch.einsum("ei,ej->eij", r_tilde, g)  # (E, coord_dim, embed_dim)
-        outer_flat = outer.reshape(-1, self.coord_dim * self.embed_dim)
-        env_agg = outer_flat.new_zeros(n_nodes, self.coord_dim * self.embed_dim)
-        env_agg.index_add_(0, dst, outer_flat)
-        env_agg = env_agg.reshape(n_nodes, self.coord_dim, self.embed_dim)
+        env_agg = None
+        if (
+            self.spin_flags is None
+            and r_tilde.device.type == "musa"
+            and r_tilde.dtype == torch.float32
+            and g.dtype == torch.float32
+        ):
+            try:
+                from deepmd_musa_ext.sezm.env_outer_agg import EnvOuterAggFn
+
+                from .edge_cache import cached_edge_csr
+
+                dst_order, dst_rowptr = cached_edge_csr(edge_cache, "dst", n_nodes)
+                env_agg = EnvOuterAggFn.apply(
+                    r_tilde, g, dst, dst_order, dst_rowptr, n_nodes
+                )
+            except Exception:
+                env_agg = None
+        if env_agg is None:
+            outer = torch.einsum("ei,ej->eij", r_tilde, g)  # (E, coord_dim, embed_dim)
+            outer_flat = outer.reshape(-1, self.coord_dim * self.embed_dim)
+            env_agg = outer_flat.new_zeros(n_nodes, self.coord_dim * self.embed_dim)
+            env_agg.index_add_(0, dst, outer_flat)
+            env_agg = env_agg.reshape(n_nodes, self.coord_dim, self.embed_dim)
 
         # === Step 4. Smooth normalization by envelope-squared degree ===
         # Reuse the cache's inverse-sqrt degree so the version-aware

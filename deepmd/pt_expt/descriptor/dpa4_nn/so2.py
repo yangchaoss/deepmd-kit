@@ -395,6 +395,7 @@ class SO2Convolution(SO2ConvolutionDP):
             self._cuda_value_train = make_cuda_so2_value(self)
         elif (
             self._native_train
+            and self.radial_degree_mixer is not None
             and operator_available("sezm_so2_value_fwd")
             and native_op_allowed(
                 dev,
@@ -480,6 +481,22 @@ class SO2Convolution(SO2ConvolutionDP):
         edge_cache: EdgeCache,
         n_nodes: int,
     ) -> torch.Tensor:
+        if (
+            self._segment_softmax_fn is None
+            and attn_logits.device.type != "cpu"
+            and (self._native_infer or self._native_train)
+            and self.compute_precision == "float32"
+            and operator_available("dpa4_segment_softmax_fwd")
+            and native_op_allowed(
+                attn_logits.device,
+                "dpa4_segment_softmax",
+                n_channel=self.attn_n_focus * self.n_atten_head,
+            )
+        ):
+            from deepmd.pt_expt.kernels.dpa4_native import dpa4_segment_softmax
+
+            self._segment_softmax_fn = dpa4_segment_softmax
+            self._segment_softmax_native = True
         if self._segment_softmax_native:
             softmax_active = self._native_train if self.training else self._native_infer
         else:

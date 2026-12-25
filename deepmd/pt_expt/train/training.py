@@ -747,6 +747,7 @@ def _finalize_compiled_lower(
     traced_lower: "torch.fx.GraphModule",
     compile_opts: dict[str, Any] | None,
     extra_options: dict[str, Any] | None = None,
+    skip_post_passes: bool = False,
 ) -> torch.nn.Module:
     """Shared post-``make_fx`` tail: strip detach, rebuild, inductor-compile.
 
@@ -771,18 +772,25 @@ def _finalize_compiled_lower(
     # On MUSA (PrivateUse1), Inductor codegen is 4-5x slower than executing the
     # make_fx GraphModule directly (NO_INDUCTOR). Move any CPU-baked tensor
     # constants onto DEVICE so MUSAGraph capture never sees H2D _to_copy ops.
-    if DEVICE.type == "musa":
+    if DEVICE.type == "musa" and __import__("os").environ.get("DP_MUSA_USE_INDUCTOR", "0") != "1":
         for attr_name in dir(traced_lower):
             if attr_name.startswith("_tensor_constant"):
                 val = getattr(traced_lower, attr_name, None)
                 if torch.is_tensor(val) and val.device.type == "cpu":
                     setattr(traced_lower, attr_name, val.to(DEVICE))
-        try:
-            from deepmd_musa_ext.fx_musa_opt import rewrite_fx_for_musa
+        if not skip_post_passes:
+            try:
+                from deepmd_musa_ext.selective_fusion import apply_selective_inductor_fusion
 
-            traced_lower = rewrite_fx_for_musa(traced_lower)
-        except ImportError:
-            pass
+                traced_lower, _n_fused = apply_selective_inductor_fusion(traced_lower)
+            except ImportError:
+                pass
+            try:
+                from deepmd_musa_ext.fx_musa_opt import rewrite_fx_for_musa
+
+                traced_lower = rewrite_fx_for_musa(traced_lower)
+            except ImportError:
+                pass
         return traced_lower
 
     # This is the common boundary immediately before every pt_expt
@@ -801,7 +809,7 @@ def _finalize_compiled_lower(
     return torch.compile(
         traced_lower,
         backend="inductor",
-        dynamic=True,
+        dynamic=(DEVICE.type != "musa"),
         options=inductor_options,
     )
 
@@ -816,6 +824,7 @@ def _trace_and_compile_graph(
     task_buffers: dict[str, torch.Tensor] | None = None,
     real_inputs: tuple[Any, ...] | None = None,
     topology_names: tuple[str, ...] = (),
+    skip_post_passes: bool = False,
 ) -> tuple[torch.nn.Module, tuple[str, ...]]:
     """Symbolic-trace ``forward_common_lower_graph`` and inductor-compile it.
 
@@ -1125,6 +1134,7 @@ def _trace_and_compile_graph(
             traced_lower,
             compile_opts,
             extra_options={"cpp.simdlen": 0},
+            skip_post_passes=skip_post_passes,
         ),
         task_buf_order,
     )
@@ -1802,6 +1812,14 @@ class _CompiledModel(torch.nn.Module):
         # Lazy compile of the GRAPH lower (cached per structure key and mode,
         # or per real shape on MUSA where tracing_mode="real" + NO_INDUCTOR is used).
         if DEVICE.type == "musa":
+            from deepmd.pt_expt.train.musa_graph_step import (
+                _edge_bucket,
+                pad_neighbor_graph_edges,
+            )
+
+            e_bucket = _edge_bucket(int(ng.edge_vec.shape[0]))
+            ng = pad_neighbor_graph_edges(ng, e_bucket)
+            edge_vec = ng.edge_vec.detach().requires_grad_(True)
             shape_key = (
                 self.training,
                 int(ng.n_node.shape[0]),
@@ -2588,12 +2606,22 @@ class Trainer(AbstractTrainer):
         weight_decay = float(optimizer_params["weight_decay"])
 
         if opt_type in ("Adam", "AdamW"):
+            opt_kwargs: dict[str, Any] = {
+                "lr": initial_lr,
+                "betas": adam_betas,
+                "eps": float(optimizer_params["adam_eps"]),
+                "weight_decay": weight_decay,
+            }
+            if (
+                DEVICE.type == "musa"
+                and not self.sharding.shards_parameters
+                and __import__("os").environ.get("DP_MUSA_OPT_GRAPH", "1") != "0"
+            ):
+                opt_kwargs["capturable"] = True
+                opt_kwargs["foreach"] = True
             self.optimizer = self._create_optimizer(
                 torch.optim.Adam if opt_type == "Adam" else torch.optim.AdamW,
-                lr=initial_lr,
-                betas=adam_betas,
-                eps=float(optimizer_params["adam_eps"]),
-                weight_decay=weight_decay,
+                **opt_kwargs,
             )
         else:
             adam_patterns = adam_route_patterns(self.models.values())
@@ -3648,10 +3676,22 @@ class Trainer(AbstractTrainer):
         """Run one pt_expt optimizer step."""
         task_key = task.key
         engine_result = None
+        _prefetched = None
         if self.training_engine is None:
             # Keep the default/off path in its established operation order.
-            self.optimizer.zero_grad(set_to_none=True)
-            input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
+            if getattr(self, "_skip_next_zero_grad", False):
+                self._skip_next_zero_grad = False
+            else:
+                self.optimizer.zero_grad(set_to_none=True)
+            _prefetchers = getattr(self, "_musa_prefetchers", None)
+            _prefetcher = _prefetchers.get(task_key) if _prefetchers is not None else None
+            if _prefetcher is not None and _prefetcher._pending is not None:
+                from deepmd.pt_expt.train.musa_graph_step import get_global_musa_stream
+
+                _prefetched = _prefetcher.consume(get_global_musa_stream())
+                input_dict, label_dict = _prefetched.input_dict, _prefetched.label_dict
+            else:
+                input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
         else:
             # Support checks see the exact sampled batch but run before any
             # optimizer or model state is changed. Native fallback then reuses
@@ -3717,12 +3757,14 @@ class Trainer(AbstractTrainer):
             _model_m = self.wrapper.model[task_key]
             _use_musa_graph = (
                 DEVICE.type == "musa"
+                and __import__("os").environ.get("DP_MUSA_USE_INDUCTOR", "0") != "1"
                 and isinstance(_model_m, _CompiledModel)
                 and input_dict.get("n_node") is None
                 and model_uses_graph_lower(_model_m.original_model)
             )
             if _use_musa_graph:
                 from deepmd.pt_expt.train.musa_graph_step import (
+                    MusaClipOptZeroGraph,
                     MusaGraphStepRunner,
                     get_global_musa_stream,
                 )
@@ -3738,18 +3780,55 @@ class Trainer(AbstractTrainer):
                         input_dict,
                         label_dict,
                         cur_lr_sched,
+                        prefetched=_prefetched,
                     )
-                    if self.gradient_max_norm > 0.0:
-                        self.nonfinite_grad_guard.update(
-                            clip_grad_norm_(
-                                self.wrapper.parameters(),
+                    _opt_handled = False
+                    if (
+                        not self.sharding.shards_parameters
+                        and __import__("os").environ.get("DP_MUSA_OPT_GRAPH", "1") != "0"
+                    ):
+                        _opt_graph = getattr(self, "_musa_clip_opt_graph", None)
+                        if _opt_graph is None:
+                            _opt_graph = MusaClipOptZeroGraph(
+                                self.optimizer,
+                                self.scheduler,
                                 self.gradient_max_norm,
-                                stable=not self.sharding.shards_parameters,
+                                self.nonfinite_grad_guard,
                             )
-                        )
-                    self._optimizer_step()
+                            self._musa_clip_opt_graph = _opt_graph
+                        _opt_handled = _opt_graph.step(self.wrapper)
+                        if _opt_handled:
+                            self._skip_next_zero_grad = True
+                    if not _opt_handled:
+                        if self.gradient_max_norm > 0.0:
+                            self.nonfinite_grad_guard.update(
+                                clip_grad_norm_(
+                                    self.wrapper.parameters(),
+                                    self.gradient_max_norm,
+                                    stable=not self.sharding.shards_parameters,
+                                )
+                            )
+                        self._optimizer_step()
                     if self.model_ema is not None:
                         self.model_ema.update(self.model)
+                if (
+                    step >= 1
+                    and step + 1 < self.num_steps
+                    and self.training_engine is None
+                    and __import__("os").environ.get("DP_MUSA_ASYNC_PREP", "1") != "0"
+                ):
+                    from deepmd.pt_expt.train.async_prep import AsyncPrepPrefetcher
+
+                    _prefetchers = getattr(self, "_musa_prefetchers", None)
+                    if _prefetchers is None:
+                        _prefetchers = {}
+                        self._musa_prefetchers = _prefetchers
+                    _prefetcher = _prefetchers.get(task_key)
+                    if _prefetcher is None:
+                        _prefetcher = AsyncPrepPrefetcher(DEVICE)
+                        _prefetchers[task_key] = _prefetcher
+                    _nxt_in, _nxt_lbl = self.get_data(is_train=True, task_key=task_key)
+                    _prefetcher.submit(_model_m.original_model, _nxt_in, _nxt_lbl)
                 return TrainStepResult(
                     task_key=task_key,
                     step=step,

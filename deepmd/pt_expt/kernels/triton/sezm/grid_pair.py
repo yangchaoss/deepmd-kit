@@ -1083,7 +1083,8 @@ def _select_launch_config(
     p_hi, p_lo = _slot_partition(p_dim)
     p_eff = p_hi + p_lo
     c_top = min(64, _next_pow2(c_per), max(16, _next_pow2(4096 // (n_acc * p_eff))))
-    preferred = _built_in_launch_config(torch.cuda.get_device_name(device), shape_key)
+    dev_mod = torch.musa if device.type == "musa" else torch.cuda
+    preferred = _built_in_launch_config(dev_mod.get_device_name(device), shape_key)
     candidates = [
         (c_blk, block_g, stages)
         for c_blk in (c_top, 32, 16)
@@ -1092,7 +1093,7 @@ def _select_launch_config(
     ]
     if preferred is not None:
         candidates.insert(0, preferred)
-    with torch.cuda.device(device):
+    with dev_mod.device(device):
         for config in dict.fromkeys(candidates):
             try:
                 compiled = kernel.warmup(

@@ -15,6 +15,7 @@ from deepmd.dpmodel.common import (
     get_xp_precision,
 )
 from deepmd.dpmodel.descriptor.dpa4_nn.embedding import (
+    EnvironmentInitialEmbedding as EnvironmentInitialEmbeddingDP,
     GeometricInitialEmbedding as GeometricInitialEmbeddingDP,
 )
 from deepmd.pt_expt.common import (
@@ -25,6 +26,7 @@ from deepmd.pt_expt.kernels.utils import (
     cuda_infer_level,
     native_infer_level,
     native_op_allowed,
+    native_train_enabled,
     operator_available,
 )
 
@@ -63,7 +65,7 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
         dev = backend_device_type()
         if (
             not self._cuda_scatter
-            and native_infer_level() >= 1
+            and (native_infer_level() >= 1 or native_train_enabled())
             and get_xp_precision(torch, self.precision) is torch.float32
             and operator_available("dpa4_zonal_scatter")
             and native_op_allowed(
@@ -83,11 +85,13 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
             if self._force_fused_scatter is None
             else self._force_fused_scatter
         )
-        return (
-            (self._cuda_scatter or self._native_scatter)
-            and not self.training
-            and target_is_non_cpu
-        )
+        if not target_is_non_cpu:
+            return False
+        if self._cuda_scatter and not self.training:
+            return True
+        if self._native_scatter and (not self.training or native_train_enabled()):
+            return True
+        return False
 
     def forward_fused_scatter(
         self,
@@ -143,3 +147,34 @@ class GeometricInitialEmbedding(GeometricInitialEmbeddingDP):
             edge_cache.inv_sqrt_deg.reshape(-1),
             n_nodes,
         )  # (N, D, C)
+
+
+@torch_module
+class EnvironmentInitialEmbedding(EnvironmentInitialEmbeddingDP):
+    """Environment initial embedding with fused MUSA CSR outer-product scatter."""
+
+    def _aggregate_outer_graph(
+        self,
+        r_tilde: torch.Tensor,
+        g: torch.Tensor,
+        edge_cache: Any,
+        n_nodes: int | torch.SymInt,
+    ) -> torch.Tensor:
+        if (
+            self.spin_flags is None
+            and edge_cache.edge_mask is None
+            and r_tilde.device.type == "musa"
+            and r_tilde.dtype == torch.float32
+            and g.dtype == torch.float32
+        ):
+            try:
+                from deepmd_musa_ext.sezm.env_outer_agg import ensure_registered
+
+                ensure_registered()
+                order, row_ptr = cached_edge_csr(edge_cache, "dst", n_nodes)
+                return torch.ops.deepmd.sezm_env_outer_agg(
+                    r_tilde, g, edge_cache.dst, order, row_ptr, n_nodes
+                )
+            except Exception:
+                pass
+        return super()._aggregate_outer_graph(r_tilde, g, edge_cache, n_nodes)
