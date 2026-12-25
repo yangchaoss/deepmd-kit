@@ -2965,6 +2965,7 @@ class Trainer(AbstractTrainer):
         self,
         is_train: bool = True,
         task_key: str = "Default",
+        to_device: bool = True,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Fetch a batch and split into input / label dicts.
 
@@ -3018,15 +3019,20 @@ class Trainer(AbstractTrainer):
                     if not np.issubdtype(val.dtype, np.integer) and val.dtype != np_float_dtype:
                         val = val.astype(np_float_dtype, copy=False)
                     t = torch.from_numpy(np.ascontiguousarray(val))
-                    if use_pinned:
-                        try:
-                            t = t.pin_memory()
-                        except Exception:
-                            pass
-                    dd[key] = t.to(DEVICE, non_blocking=use_pinned)
+                    if to_device:
+                        if use_pinned:
+                            try:
+                                t = t.pin_memory()
+                            except Exception:
+                                pass
+                        dd[key] = t.to(DEVICE, non_blocking=use_pinned)
+                    else:
+                        dd[key] = t
                 elif isinstance(val, (float, np.bool_)):
                     dd[key] = torch.tensor(
-                        float(val), dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
+                        float(val),
+                        dtype=GLOBAL_PT_FLOAT_PRECISION,
+                        device=DEVICE if to_device else "cpu",
                     )
         # requires_grad on coord for force computation via autograd
         if "coord" in input_dict and input_dict["coord"] is not None:
@@ -3587,6 +3593,8 @@ class Trainer(AbstractTrainer):
 
     def _close_data_systems(self) -> None:
         """Release asynchronous data pipelines owned by this trainer."""
+        for _pf in getattr(self, "_musa_prefetchers", {}).values():
+            _pf.close()
         closed: set[int] = set()
         for data_by_task in (
             self.training_data_by_task,
@@ -3685,7 +3693,7 @@ class Trainer(AbstractTrainer):
                 self.optimizer.zero_grad(set_to_none=True)
             _prefetchers = getattr(self, "_musa_prefetchers", None)
             _prefetcher = _prefetchers.get(task_key) if _prefetchers is not None else None
-            if _prefetcher is not None and _prefetcher._pending is not None:
+            if _prefetcher is not None and _prefetcher.has_pending():
                 from deepmd.pt_expt.train.musa_graph_step import get_global_musa_stream
 
                 _prefetched = _prefetcher.consume(get_global_musa_stream())
@@ -3827,8 +3835,12 @@ class Trainer(AbstractTrainer):
                     if _prefetcher is None:
                         _prefetcher = AsyncPrepPrefetcher(DEVICE)
                         _prefetchers[task_key] = _prefetcher
-                    _nxt_in, _nxt_lbl = self.get_data(is_train=True, task_key=task_key)
-                    _prefetcher.submit(_model_m.original_model, _nxt_in, _nxt_lbl)
+                    _prefetcher.submit_async(
+                        _model_m.original_model,
+                        lambda: self.get_data(
+                            is_train=True, task_key=task_key, to_device=False
+                        ),
+                    )
                 return TrainStepResult(
                     task_key=task_key,
                     step=step,

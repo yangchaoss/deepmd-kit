@@ -39,18 +39,42 @@ def _edge_bucket(n_edge: int) -> int:
     return ((n_edge + _EDGE_BUCKET_STEP - 1) // _EDGE_BUCKET_STEP) * _EDGE_BUCKET_STEP
 
 
+def _build_dst_csr(dst: torch.Tensor, n_cap: int) -> tuple[torch.Tensor, torch.Tensor]:
+    order = torch.argsort(dst, dim=0, stable=True)
+    counts = (
+        dst.new_zeros(n_cap, dtype=torch.int32)
+        .index_add(0, dst, torch.ones(dst.shape[0], dtype=torch.int32, device=dst.device))
+        .to(torch.int64)
+    )
+    row_ptr = torch.cat([counts.new_zeros(1), torch.cumsum(counts, 0)])
+    return order, row_ptr
+
+
 def pad_neighbor_graph_edges(ng: NeighborGraph, target_edges: int) -> NeighborGraph:
     """Pad NeighborGraph edge arrays to ``target_edges`` with ``edge_mask=False``."""
     e_real = int(ng.edge_vec.shape[0])
-    if target_edges <= e_real:
-        return ng
-    pad = target_edges - e_real
     dev = ng.edge_vec.device
     n_cap = (
         int(ng.destination_row_ptr.shape[0]) - 1
         if ng.destination_row_ptr is not None
         else max(1, int(ng.n_node.sum()))
     )
+    if target_edges <= e_real:
+        if ng.destination_order is None or ng.destination_row_ptr is None:
+            dst_order, dst_row_ptr = _build_dst_csr(ng.edge_index[1], max(1, n_cap))
+            return NeighborGraph(
+                n_node=ng.n_node,
+                edge_index=ng.edge_index,
+                edge_vec=ng.edge_vec,
+                edge_mask=ng.edge_mask,
+                destination_order=dst_order,
+                destination_row_ptr=dst_row_ptr,
+                source_order=ng.source_order,
+                source_row_ptr=ng.source_row_ptr,
+                n_local=ng.n_local,
+            )
+        return ng
+    pad = target_edges - e_real
     pad_idx = torch.arange(pad, dtype=ng.edge_index.dtype, device=dev) % max(1, n_cap)
     edge_index = torch.cat(
         [ng.edge_index, torch.stack([pad_idx, pad_idx], dim=0)],
@@ -63,17 +87,7 @@ def pad_neighbor_graph_edges(ng: NeighborGraph, target_edges: int) -> NeighborGr
         [ng.edge_mask, torch.zeros((pad,), dtype=ng.edge_mask.dtype, device=dev)],
         dim=0,
     )
-    destination_order = (
-        torch.cat(
-            [
-                ng.destination_order,
-                torch.arange(e_real, target_edges, dtype=ng.destination_order.dtype, device=dev),
-            ],
-            dim=0,
-        )
-        if ng.destination_order is not None
-        else None
-    )
+    destination_order, destination_row_ptr = _build_dst_csr(edge_index[1], max(1, n_cap))
     source_order = (
         torch.cat(
             [
@@ -91,7 +105,7 @@ def pad_neighbor_graph_edges(ng: NeighborGraph, target_edges: int) -> NeighborGr
         edge_vec=edge_vec,
         edge_mask=edge_mask,
         destination_order=destination_order,
-        destination_row_ptr=ng.destination_row_ptr,
+        destination_row_ptr=destination_row_ptr,
         source_order=source_order,
         source_row_ptr=ng.source_row_ptr,
         n_local=ng.n_local,
@@ -504,6 +518,15 @@ class MusaGraphStepRunner:
                             dst[e_real:].zero_()
                     else:
                         dst.detach().copy_(src.detach())
+                if (
+                    bucket.static_graph_args[6] is not None
+                    and bucket.static_graph_args[7] is not None
+                    and (live_args[6] is None or live_args[7] is None or e_bucket > e_real)
+                ):
+                    n_cap = max(1, int(bucket.static_node_index.shape[0]))
+                    d_ord, d_rp = _build_dst_csr(bucket.static_graph_args[3][1], n_cap)
+                    bucket.static_graph_args[6].copy_(d_ord)
+                    bucket.static_graph_args[7].copy_(d_rp)
                 bucket.static_node_index.copy_(node_index)
                 bucket.static_cur_lr.fill_(cur_lr)
                 for k, v in label_dict.items():

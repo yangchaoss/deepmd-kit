@@ -320,7 +320,7 @@ def edge_energy_deriv(
             @staticmethod
             def forward(ctx, x, order, row_ptr, endpoint, n_nodes: int):
                 ctx.save_for_backward(endpoint)
-                return csr_segment_sum(x, order, row_ptr, n_nodes)
+                return csr_segment_sum(x, order, row_ptr, n_nodes, dst=endpoint)
 
             @staticmethod
             def backward(ctx, grad_out):

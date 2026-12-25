@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Async H2D + NeighborGraph prefetcher on a dedicated MUSA stream."""
+"""Async H2D + NeighborGraph prefetcher on a dedicated MUSA stream + worker thread."""
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -27,7 +28,10 @@ def _to_device_async(obj: Any, device: torch.device) -> Any:
         if obj.device == device:
             return obj
         if obj.device.type == "cpu" and not obj.is_pinned():
-            obj = obj.pin_memory()
+            try:
+                obj = obj.pin_memory()
+            except Exception:
+                pass
         return obj.to(device, non_blocking=True)
     if isinstance(obj, dict):
         return {k: _to_device_async(v, device) for k, v in obj.items()}
@@ -35,7 +39,7 @@ def _to_device_async(obj: Any, device: torch.device) -> Any:
 
 
 class AsyncPrepPrefetcher:
-    """Overlap step ``t+1`` H2D + ``build_neighbor_graph`` with step ``t`` compute."""
+    """Overlap step ``t+1`` data fetch + H2D + ``build_neighbor_graph`` with step ``t`` compute."""
 
     def __init__(self, device: torch.device | str = "musa:0") -> None:
         self.device = torch.device(device)
@@ -47,6 +51,13 @@ class AsyncPrepPrefetcher:
             else None
         )
         self._pending: PrefetchedBatch | None = None
+        self._pending_future: Future[PrefetchedBatch] | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._worker_device_initialized = False
+
+    def has_pending(self) -> bool:
+        """Return whether a prefetched batch is pending or in flight."""
+        return self._pending is not None or self._pending_future is not None
 
     def _prepare_sync(
         self,
@@ -55,7 +66,11 @@ class AsyncPrepPrefetcher:
         label_dict_cpu: dict[str, Any],
     ) -> PrefetchedBatch:
         atype_cpu = input_dict_cpu["atype"]
-        all_real_cpu = bool((atype_cpu >= 0).all()) if torch.is_tensor(atype_cpu) and atype_cpu.device.type == "cpu" else None
+        all_real_cpu = (
+            bool((atype_cpu >= 0).all())
+            if torch.is_tensor(atype_cpu) and atype_cpu.device.type == "cpu"
+            else None
+        )
         input_gpu = _to_device_async(input_dict_cpu, self.device)
         label_gpu = _to_device_async(label_dict_cpu, self.device)
 
@@ -97,6 +112,28 @@ class AsyncPrepPrefetcher:
             ready_event=ev,
         )
 
+    def _run_on_prep_stream(
+        self,
+        model: Any,
+        input_dict_cpu: dict[str, Any],
+        label_dict_cpu: dict[str, Any],
+    ) -> PrefetchedBatch:
+        if not self._worker_device_initialized:
+            if self.device.type == "musa":
+                torch.musa.set_device(self.device)
+            elif self.device.type == "cuda":
+                torch.cuda.set_device(self.device)
+            self._worker_device_initialized = True
+        if self.prep_stream is None:
+            return self._prepare_sync(model, input_dict_cpu, label_dict_cpu)
+        ctx = (
+            torch.musa.stream(self.prep_stream)
+            if self.device.type == "musa"
+            else torch.cuda.stream(self.prep_stream)
+        )
+        with ctx:
+            return self._prepare_sync(model, input_dict_cpu, label_dict_cpu)
+
     def submit(
         self,
         model: Any,
@@ -104,25 +141,39 @@ class AsyncPrepPrefetcher:
         label_dict_cpu: dict[str, Any],
     ) -> None:
         """Schedule step ``t+1`` H2D + neighbor graph build on ``prep_stream``."""
-        if self._pending is not None:
+        if self.has_pending():
             raise RuntimeError("Previous prefetched batch was not consumed")
-        if self.prep_stream is None:
-            self._pending = self._prepare_sync(model, input_dict_cpu, label_dict_cpu)
-            return
-        ctx = (
-            torch.musa.stream(self.prep_stream)
-            if self.device.type == "musa"
-            else torch.cuda.stream(self.prep_stream)
-        )
-        with ctx:
-            self._pending = self._prepare_sync(model, input_dict_cpu, label_dict_cpu)
+        self._pending = self._run_on_prep_stream(model, input_dict_cpu, label_dict_cpu)
+
+    def submit_async(
+        self,
+        model: Any,
+        fetch_fn: Callable[[], tuple[dict[str, Any], dict[str, Any]]],
+    ) -> None:
+        """Offload step ``t+1`` data fetch + H2D + neighbor graph build to a worker thread."""
+        if self.has_pending():
+            raise RuntimeError("Previous prefetched batch was not consumed")
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="dp-async-prep"
+            )
+
+        def _worker() -> PrefetchedBatch:
+            inp_cpu, lbl_cpu = fetch_fn()
+            return self._run_on_prep_stream(model, inp_cpu, lbl_cpu)
+
+        self._pending_future = self._executor.submit(_worker)
 
     def consume(self, compute_stream: Any = None) -> PrefetchedBatch:
         """Wait for the prefetched batch on ``compute_stream`` and return it."""
-        if self._pending is None:
+        if self._pending_future is not None:
+            batch = self._pending_future.result()
+            self._pending_future = None
+        elif self._pending is not None:
+            batch = self._pending
+            self._pending = None
+        else:
             raise RuntimeError("No prefetched batch pending")
-        batch = self._pending
-        self._pending = None
         if batch.ready_event is not None:
             if compute_stream is None:
                 compute_stream = (
@@ -132,3 +183,15 @@ class AsyncPrepPrefetcher:
                 )
             compute_stream.wait_event(batch.ready_event)
         return batch
+
+    def close(self) -> None:
+        """Shut down the background worker thread if active."""
+        if self._pending_future is not None:
+            try:
+                self._pending_future.result()
+            except Exception:
+                pass
+            self._pending_future = None
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
