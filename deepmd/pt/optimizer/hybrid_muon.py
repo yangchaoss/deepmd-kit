@@ -336,6 +336,167 @@ if TRITON_AVAILABLE:
                 d_out.stride(1),
             )
 
+    _APPLY_PTR_CACHE: dict[tuple[tuple[int, ...], tuple[int, ...]], tuple[Any, ...]] = {}
+    _ADAM_PTR_CACHE: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    _WD_PTR_CACHE: dict[tuple[int, ...], tuple[Any, ...]] = {}
+
+    @triton.jit
+    def _mt_adam_fused_ptr_kernel(
+        p_ptrs_ptr,
+        g_ptrs_ptr,
+        ea_ptrs_ptr,
+        eas_ptrs_ptr,
+        numels_ptr,
+        decay_ptr,
+        lr_ptr,
+        b1p_ptr,
+        b2p_ptr,
+        beta1,
+        beta2,
+        one_minus_beta1,
+        one_minus_beta2,
+        adam_lr_factor,
+        wd_eff,
+        eps,
+        BLOCK: tl.constexpr,
+    ):
+        tid = tl.program_id(0)
+        cid = tl.program_id(1)
+        nw = tl.load(numels_ptr + tid)
+        if cid * BLOCK >= nw:
+            return
+        lr = tl.load(lr_ptr)
+        b1p = tl.load(b1p_ptr)
+        b2p = tl.load(b2p_ptr)
+        has_decay = tl.load(decay_ptr + tid)
+        step_size = lr * tl.div_rn(adam_lr_factor, 1.0 - b1p)
+        bc2 = 1.0 - b2p
+        wd_scale = 1.0 - lr * wd_eff
+        p_base = tl.load(p_ptrs_ptr + tid).to(tl.pointer_type(tl.float32))
+        g_base = tl.load(g_ptrs_ptr + tid).to(tl.pointer_type(tl.float32))
+        ea_base = tl.load(ea_ptrs_ptr + tid).to(tl.pointer_type(tl.float32))
+        eas_base = tl.load(eas_ptrs_ptr + tid).to(tl.pointer_type(tl.float32))
+        offs = cid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < nw
+        p = tl.load(p_base + offs, mask=mask)
+        if has_decay != 0:
+            p = p * wd_scale
+        g = tl.load(g_base + offs, mask=mask)
+        ea = tl.load(ea_base + offs, mask=mask)
+        eas = tl.load(eas_base + offs, mask=mask)
+        ea = ea + one_minus_beta1 * (g - ea)
+        eas = eas + one_minus_beta2 * (g * g - eas)
+        denom = tl.sqrt(tl.div_rn(eas, bc2)) + eps
+        p = p - tl.div_rn(ea, denom) * step_size
+        tl.store(ea_base + offs, ea, mask=mask)
+        tl.store(eas_base + offs, eas, mask=mask)
+        tl.store(p_base + offs, p, mask=mask)
+
+
+    @triton.jit
+    def _mt_wd_ptr_kernel(
+        p_ptrs_ptr,
+        numels_ptr,
+        factor_ptr,
+        BLOCK: tl.constexpr,
+    ):
+        tid = tl.program_id(0)
+        cid = tl.program_id(1)
+        nw = tl.load(numels_ptr + tid)
+        if cid * BLOCK >= nw:
+            return
+        factor = tl.load(factor_ptr)
+        p_base = tl.load(p_ptrs_ptr + tid).to(tl.pointer_type(tl.float32))
+        offs = cid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < nw
+        p = tl.load(p_base + offs, mask=mask)
+        tl.store(p_base + offs, p * factor, mask=mask)
+
+    @triton.jit
+    def _mt_sub_mul_ptr_kernel(
+        p_ptrs_ptr,
+        d_ptrs_ptr,
+        numels_ptr,
+        lr_ptr,
+        BLOCK: tl.constexpr,
+    ):
+        tid = tl.program_id(0)
+        cid = tl.program_id(1)
+        nw = tl.load(numels_ptr + tid)
+        if cid * BLOCK >= nw:
+            return
+        lr = tl.load(lr_ptr)
+        p_base = tl.load(p_ptrs_ptr + tid).to(tl.pointer_type(tl.float32))
+        d_base = tl.load(d_ptrs_ptr + tid).to(tl.pointer_type(tl.float32))
+        offs = cid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < nw
+        p = tl.load(p_base + offs, mask=mask)
+        d = tl.load(d_base + offs, mask=mask)
+        tl.store(p_base + offs, p - d * lr, mask=mask)
+
+
+    @triton.jit
+    def _fused_magma_kernel(
+        g_ptrs_ptr,  # noqa: ANN001
+        m_ptrs_ptr,  # noqa: ANN001
+        dims_ptr,  # noqa: ANN001
+        cols_ptr,  # noqa: ANN001
+        g_sr_ptr,  # noqa: ANN001
+        g_sc_ptr,  # noqa: ANN001
+        sc_ptrs_ptr,  # noqa: ANN001
+        scale_out_ptr,  # noqa: ANN001
+        decay: tl.constexpr,
+        eps: tl.constexpr,
+        tau: tl.constexpr,
+        sig_min: tl.constexpr,
+        sig_range: tl.constexpr,
+        min_scale: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ) -> None:
+        """Compute Magma-lite cosine alignment + EMA + damping scales for all blocks."""
+        bid = tl.program_id(0)
+        g_ptr = tl.load(g_ptrs_ptr + bid).to(tl.pointer_type(tl.float32))
+        m_ptr = tl.load(m_ptrs_ptr + bid).to(tl.pointer_type(tl.float32))
+        sc_ptr = tl.load(sc_ptrs_ptr + bid).to(tl.pointer_type(tl.float32))
+        dim = tl.load(dims_ptr + bid)
+        cols = tl.load(cols_ptr + bid)
+        g_sr = tl.load(g_sr_ptr + bid)
+        g_sc = tl.load(g_sc_ptr + bid)
+        is_contig = (g_sr == cols) & (g_sc == 1)
+
+        dot_vec = tl.zeros([BLOCK_D], dtype=tl.float32)
+        m2_vec = tl.zeros([BLOCK_D], dtype=tl.float32)
+        g2_vec = tl.zeros([BLOCK_D], dtype=tl.float32)
+        offs = tl.arange(0, BLOCK_D)
+        for base in range(0, dim, BLOCK_D):
+            idx = base + offs
+            mask = idx < dim
+            if is_contig:
+                g = tl.load(g_ptr + idx, mask=mask, other=0.0)
+            else:
+                r = idx // cols
+                c = idx % cols
+                g = tl.load(g_ptr + r * g_sr + c * g_sc, mask=mask, other=0.0)
+            m = tl.load(m_ptr + idx, mask=mask, other=0.0)
+            dot_vec += m * g
+            m2_vec += m * m
+            g2_vec += g * g
+
+        dot_acc = tl.sum(dot_vec, axis=0)
+        m2_acc = tl.sum(m2_vec, axis=0)
+        g2_acc = tl.sum(g2_vec, axis=0)
+
+        denom = tl.maximum(tl.sqrt(m2_acc) * tl.sqrt(g2_acc), eps)
+        cos = tl.minimum(tl.maximum(dot_acc / denom, -1.0), 1.0)
+        raw_sig = 1.0 / (1.0 + tl.exp(-(cos / tau)))
+        raw_score = tl.minimum(tl.maximum((raw_sig - sig_min) / sig_range, 0.0), 1.0)
+
+        old_sc = tl.load(sc_ptr)
+        new_sc = decay * old_sc + (1.0 - decay) * raw_score
+        tl.store(sc_ptr, new_sc)
+        out_scale = min_scale + (1.0 - min_scale) * new_sc
+        tl.store(scale_out_ptr + bid, out_scale)
+
 
 # ============================================================================
 # Flash Newton-Schulz orthogonalization (triton-accelerated)
@@ -517,6 +678,7 @@ class _GramNewtonSchulzOrthogonalizer:
             (float(a), float(b), float(c)) for a, b, c in POLAR_EXPRESS_COEFFICIENTS
         )
         self._restart_iteration_set = frozenset((2,))
+        self._scaled_eye_cache: dict[tuple[int, int, float, torch.device, torch.dtype], torch.Tensor] = {}
 
     def __call__(self, X: torch.Tensor) -> torch.Tensor:
         """
@@ -567,20 +729,30 @@ class _GramNewtonSchulzOrthogonalizer:
 
         return X.to(original_dtype).reshape(original_shape)
 
-    def _gram_newton_schulz(self, X: torch.Tensor) -> torch.Tensor:
-        # === Step 1. Initialize R_0 = X_0 @ X_0^T and the batch identity ===
-        gram_matrix = torch.bmm(X, X.mT)
-        batch_size = gram_matrix.size(0)
-        identity = (
-            torch.eye(
-                gram_matrix.size(-1),
-                device=X.device,
-                dtype=X.dtype,
-            )
+    def _get_scaled_eye(
+        self, batch_size: int, dim: int, coef_a: float, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        key = (batch_size, dim, coef_a, device, dtype)
+        cached = self._scaled_eye_cache.get(key)
+        if cached is not None:
+            return cached
+        val = (
+            torch.eye(dim, device=device, dtype=dtype)
+            .mul(coef_a)
             .unsqueeze(0)
             .expand(batch_size, -1, -1)
             .contiguous()
         )
+        capturing = device.type == "musa" and torch.musa.is_current_stream_capturing()
+        if not capturing and len(self._scaled_eye_cache) < 64:
+            self._scaled_eye_cache[key] = val
+        return val
+
+    def _gram_newton_schulz(self, X: torch.Tensor) -> torch.Tensor:
+        # === Step 1. Initialize R_0 = X_0 @ X_0^T ===
+        gram_matrix = torch.bmm(X, X.mT)
+        batch_size = gram_matrix.size(0)
+        dim = gram_matrix.size(-1)
         transform = None
 
         for idx, (coef_a, coef_b, coef_c) in enumerate(self.ns_coefficients):
@@ -601,7 +773,9 @@ class _GramNewtonSchulzOrthogonalizer:
             # === Step 4. Accumulate Q_k ===
             if idx == 0 or idx in self._restart_iteration_set:
                 # Q_k = Z_k + a * I
-                transform = poly + coef_a * identity
+                transform = poly + self._get_scaled_eye(
+                    batch_size, dim, coef_a, X.device, X.dtype
+                )
             else:
                 # Q_k = Q_{k-1} @ (Z_k + a * I) = a * Q_{k-1} + Q_{k-1} @ Z_k
                 transform = torch.baddbmm(
@@ -1194,6 +1368,196 @@ class HybridMuonOptimizer(Optimizer):
 
         return scales
 
+    def _compute_magma_scales_triton(
+        self,
+        buckets: dict[
+            tuple[int, int, torch.device, torch.dtype],
+            list[tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]],
+        ],
+        device: torch.device,
+    ) -> dict[int, torch.Tensor]:
+        """Compute Magma-lite scales across all buckets in one fused Triton launch."""
+        entries_meta: list[
+            tuple[int, int, int, int, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = []
+        for (rows, cols, _, _), bucket_entries in buckets.items():
+            flat_dim = rows * cols
+            for entry, _, grad, mbuf in bucket_entries:
+                if (
+                    grad.dtype != torch.float32
+                    or mbuf.dtype != torch.float32
+                    or not mbuf.is_contiguous()
+                    or grad.ndim < 2
+                ):
+                    return {}
+                bs = entry["batch_size"]
+                if bs > 1 and grad.ndim != 3:
+                    return {}
+                p = entry["param"]
+                state = self.state[p]
+                sc = state.get("magma_score")
+                if (
+                    sc is None
+                    or sc.ndim != 1
+                    or sc.numel() != bs
+                    or sc.device != p.device
+                ):
+                    sc = torch.full((bs,), 0.5, dtype=torch.float32, device=p.device)
+                    state["magma_score"] = sc
+                elif sc.dtype != torch.float32:
+                    sc = sc.to(dtype=torch.float32, device=p.device)
+                    state["magma_score"] = sc
+                entries_meta.append((id(p), bs, flat_dim, cols, grad, mbuf, sc))
+        if not entries_meta:
+            return {}
+        entries_meta.sort(key=lambda item: item[4].data_ptr())
+        cache_key = tuple(
+            ptr
+            for _, _, _, _, g, m, s in entries_meta
+            for ptr in (g.data_ptr(), m.data_ptr(), s.data_ptr())
+        )
+
+        cache = getattr(self, "_magma_triton_cache", None)
+        if cache is None:
+            cache = {}
+            self._magma_triton_cache = cache
+        cached = cache.get(cache_key)
+        if cached is None:
+            cached = self._build_magma_triton_cache_entry(entries_meta, device)
+            cache[cache_key] = cached
+
+        (
+            n_blocks,
+            g_ptrs_t,
+            m_ptrs_t,
+            dims_t,
+            cols_t,
+            g_sr_t,
+            g_sc_t,
+            sc_ptrs_t,
+            scale_out,
+            bs_tuple,
+            pids,
+        ) = cached
+        with torch.get_device_module(device.type).device(device.index):
+            _fused_magma_kernel[(n_blocks,)](
+                g_ptrs_t,
+                m_ptrs_t,
+                dims_t,
+                cols_t,
+                g_sr_t,
+                g_sc_t,
+                sc_ptrs_t,
+                scale_out,
+                MAGMA_EMA_DECAY,
+                MAGMA_EPS,
+                MAGMA_TAU,
+                MAGMA_SIGMOID_MIN,
+                MAGMA_SIGMOID_MAX - MAGMA_SIGMOID_MIN,
+                MAGMA_MIN_SCALE,
+                BLOCK_D=1024,
+            )
+        splits = scale_out.split(bs_tuple)
+        return dict(zip(pids, splits, strict=True))
+
+    @staticmethod
+    def _build_magma_triton_cache_entry(
+        entries_meta: list[
+            tuple[int, int, int, int, torch.Tensor, torch.Tensor, torch.Tensor]
+        ],
+        device: torch.device,
+    ) -> tuple[Any, ...]:
+        g_ptrs: list[int] = []
+        m_ptrs: list[int] = []
+        dims: list[int] = []
+        cols_list: list[int] = []
+        g_srs: list[int] = []
+        g_scs: list[int] = []
+        sc_ptrs: list[int] = []
+        bs_list: list[int] = []
+        param_ids: list[int] = []
+        for pid, bs, fdim, cols, grad, mbuf, sc in entries_meta:
+            g_sb = grad.stride(0) * 4 if bs > 1 else 0
+            g_sr = grad.stride(-2)
+            g_sc = grad.stride(-1)
+            for b in range(bs):
+                g_ptrs.append(grad.data_ptr() + b * g_sb)
+                m_ptrs.append(mbuf.data_ptr() + b * fdim * 4)
+                dims.append(fdim)
+                cols_list.append(cols)
+                g_srs.append(g_sr)
+                g_scs.append(g_sc)
+                sc_ptrs.append(sc.data_ptr() + b * 4)
+            bs_list.append(bs)
+            param_ids.append(pid)
+        n_blocks = len(dims)
+        return (
+            n_blocks,
+            torch.tensor(g_ptrs, dtype=torch.int64, device=device),
+            torch.tensor(m_ptrs, dtype=torch.int64, device=device),
+            torch.tensor(dims, dtype=torch.int32, device=device),
+            torch.tensor(cols_list, dtype=torch.int32, device=device),
+            torch.tensor(g_srs, dtype=torch.int32, device=device),
+            torch.tensor(g_scs, dtype=torch.int32, device=device),
+            torch.tensor(sc_ptrs, dtype=torch.int64, device=device),
+            torch.empty((n_blocks,), dtype=torch.float32, device=device),
+            tuple(bs_list),
+            tuple(param_ids),
+        )
+
+    def _warm_magma_triton_cache(
+        self, grad_map: dict[int, torch.Tensor] | None, device: torch.device
+    ) -> None:
+        """Pre-build Triton Magma pointer tables before CUDA/MUSA graph capture."""
+        if not TRITON_AVAILABLE or device.type not in ("cuda", "musa"):
+            return
+        self._build_param_routing()
+        for group_idx, group in enumerate(self.param_groups):
+            if not bool(group.get("magma_muon", True)):
+                continue
+            route = self._routing[group_idx]
+            entries_meta: list[
+                tuple[int, int, int, int, torch.Tensor, torch.Tensor, torch.Tensor]
+            ] = []
+            for entry in route["muon_params"]:
+                p = entry["param"]
+                grad = grad_map.get(id(p)) if grad_map is not None else p.grad
+                if grad is None or grad.ndim < 2:
+                    continue
+                state = self.state.get(p)
+                if not state or "momentum_buffer" not in state or "magma_score" not in state:
+                    continue
+                mbuf = state["momentum_buffer"]
+                sc = state["magma_score"]
+                bs = entry["batch_size"]
+                if (
+                    grad.dtype != torch.float32
+                    or mbuf.dtype != torch.float32
+                    or sc.dtype != torch.float32
+                    or not mbuf.is_contiguous()
+                    or (bs > 1 and grad.ndim != 3)
+                ):
+                    continue
+                cols = entry["cols"]
+                fdim = entry["rows"] * cols
+                entries_meta.append((id(p), bs, fdim, cols, grad, mbuf, sc))
+            if not entries_meta:
+                continue
+            entries_meta.sort(key=lambda item: item[4].data_ptr())
+            cache_key = tuple(
+                ptr
+                for _, _, _, _, g, m, s in entries_meta
+                for ptr in (g.data_ptr(), m.data_ptr(), s.data_ptr())
+            )
+            cache = getattr(self, "_magma_triton_cache", None)
+            if cache is None:
+                cache = {}
+                self._magma_triton_cache = cache
+            if cache_key not in cache:
+                cache[cache_key] = self._build_magma_triton_cache_entry(
+                    entries_meta, device
+                )
+
     def _compute_magma_scale(
         self,
         param: torch.Tensor,
@@ -1469,6 +1833,7 @@ class HybridMuonOptimizer(Optimizer):
         magma_scales_map: dict[int, torch.Tensor],
         out_params: list[torch.Tensor],
         out_deltas: list[torch.Tensor],
+        musa_streams: tuple[Any, ...] | None = None,
     ) -> None:
         """Column-pad merge across rectangular buckets sharing the same min_dim.
 
@@ -1512,9 +1877,12 @@ class HybridMuonOptimizer(Optimizer):
         The finished deltas are appended to ``out_params`` / ``out_deltas``;
         the caller applies every route's update as one multi-tensor kernel.
         """
-        # --- Group rectangular buckets by (min_dim, device, dtype) ---
+        # --- Group rectangular buckets by (min_dim_group, device, dtype) ---
+        # On MUSA, rectangular buckets with 16-aligned min_dim in [48, 96] and
+        # max_dim <= 192 produce bit-identical FP16 Gram NS results when padded
+        # to the group max (min_dim, max_dim).
         super_buckets: dict[
-            tuple[int, torch.device, torch.dtype],
+            tuple[Any, torch.device, torch.dtype],
             list[
                 tuple[
                     int,
@@ -1534,77 +1902,117 @@ class HybridMuonOptimizer(Optimizer):
 
         for (rows, cols, dev, dt), bucket_entries in gram_buckets.items():
             min_dim = min(rows, cols)
+            max_dim = max(rows, cols)
             transposed = rows > cols
-            sb_key = (min_dim, dev, dt)
+            if (
+                dev.type == "musa"
+                and 48 <= min_dim <= 96
+                and min_dim % 16 == 0
+                and max_dim <= 192
+            ):
+                sb_key: tuple[Any, torch.device, torch.dtype] = ("m48_96", dev, dt)
+            else:
+                sb_key = (min_dim, dev, dt)
             if sb_key not in super_buckets:
                 super_buckets[sb_key] = []
             super_buckets[sb_key].append((rows, cols, transposed, bucket_entries))
 
         gram_orth = self._get_gram_orthogonalizer()
 
-        for (_min_dim, _dev, _dt), sub_list in super_buckets.items():
-            # Find the maximum large-dimension across all sub-buckets.
+        def _run_super_bucket(_dev: torch.device, sub_list: list[Any]) -> None:
+            # Find the maximum (min_dim, max_dim) across all sub-buckets.
+            padded_min_dim = max(min(r, c) for r, c, _, _ in sub_list)
             padded_max_dim = max(max(r, c) for r, c, _, _ in sub_list)
 
-            # Collect all matrices in wide orientation (min_dim, padded_max_dim).
+            # Collect all matrices in wide orientation (padded_min_dim, padded_max_dim).
             all_wide: list[torch.Tensor] = []
             # Track per-matrix metadata for the split-back phase.
-            # Each entry: (param_entry, batch_size, orig_max_dim, was_transposed)
-            all_meta: list[tuple[dict[str, Any], int, int, bool]] = []
+            # Each entry: (param_entry, batch_size, orig_min_dim, orig_max_dim, was_transposed)
+            all_meta: list[tuple[dict[str, Any], int, int, int, bool]] = []
 
             for rows, cols, was_transposed, bucket_entries in sub_list:
+                orig_min_dim = min(rows, cols)
                 orig_max_dim = max(rows, cols)
+                pad_h = padded_min_dim - orig_min_dim
+                pad_w = padded_max_dim - orig_max_dim
                 for entry, update_tensor, _, _ in bucket_entries:
                     bs = entry["batch_size"]
                     mat = _reshape_update_to_matrix_batch(update_tensor, bs, rows, cols)
-                    # Orient to wide: (bs, min_dim, orig_max_dim)
+                    # Orient to wide: (bs, orig_min_dim, orig_max_dim)
                     if was_transposed:
                         mat = mat.transpose(-2, -1)
-                    # Pad columns if needed: (bs, min_dim, padded_max_dim)
-                    pad_width = padded_max_dim - orig_max_dim
-                    if pad_width > 0:
-                        mat = torch.nn.functional.pad(mat, (0, pad_width))
+                    # Pad rows/cols if needed: (bs, padded_min_dim, padded_max_dim)
+                    if pad_w > 0 or pad_h > 0:
+                        mat = torch.nn.functional.pad(mat, (0, pad_w, 0, pad_h))
                     all_wide.append(mat)
-                    all_meta.append((entry, bs, orig_max_dim, was_transposed))
+                    all_meta.append(
+                        (entry, bs, orig_min_dim, orig_max_dim, was_transposed)
+                    )
 
             # Single Gram NS call on the entire super-bucket.
-            # Shape: (total_batch, min_dim, padded_max_dim)
+            # Shape: (total_batch, padded_min_dim, padded_max_dim)
             stacked = torch.cat(all_wide, dim=0)
             orthogonalized = gram_orth(stacked)
 
             # Split back, unpad, un-transpose, apply scale + Magma + update.
+            if all_meta:
+                first_id = id(all_meta[0][0]["param"])
+                if first_id in magma_scales_map:
+                    scale_parts: list[torch.Tensor] = []
+                    for entry, _bs, _omid, _omd, _wt in all_meta:
+                        orig_rows, orig_cols = entry["rows"], entry["cols"]
+                        s = (
+                            lr_adjust_coeff * math.sqrt(float(max(orig_rows, orig_cols)))
+                            if lr_adjust <= 0
+                            else max(1.0, orig_rows / orig_cols) ** 0.5
+                        )
+                        scale_parts.append(magma_scales_map[id(entry["param"])] * s)
+                    combined = (
+                        torch.cat(scale_parts, dim=0)
+                        .view(-1, 1, 1)
+                        .to(dtype=orthogonalized.dtype, device=orthogonalized.device)
+                    )
+                    orthogonalized.mul_(combined)
+                    has_combined_scale = True
+                else:
+                    has_combined_scale = False
+            else:
+                has_combined_scale = False
+
             offset = 0
-            for entry, bs, orig_max_dim, was_transposed in all_meta:
+            for entry, bs, orig_min_dim, orig_max_dim, was_transposed in all_meta:
                 orth_slice = orthogonalized[offset : offset + bs]
                 offset += bs
 
-                # Unpad: keep only the first orig_max_dim columns.
-                if orig_max_dim < padded_max_dim:
-                    orth_slice = orth_slice[:, :, :orig_max_dim]
+                # Unpad: keep only the first (orig_min_dim, orig_max_dim) block.
+                if orig_min_dim < padded_min_dim or orig_max_dim < padded_max_dim:
+                    orth_slice = orth_slice[:, :orig_min_dim, :orig_max_dim]
 
                 # Un-transpose back to original (rows, cols) orientation.
                 if was_transposed:
                     orth_slice = orth_slice.transpose(-2, -1)
 
-                # Per-entry scale (depends on original max(rows, cols)).
-                orig_rows, orig_cols = entry["rows"], entry["cols"]
-                if lr_adjust <= 0:
-                    scale = lr_adjust_coeff * math.sqrt(
-                        float(max(orig_rows, orig_cols))
-                    )
-                else:
-                    scale = max(1.0, orig_rows / orig_cols) ** 0.5
-                orth_slice = orth_slice * scale
+                if not has_combined_scale:
+                    orig_rows, orig_cols = entry["rows"], entry["cols"]
+                    if lr_adjust <= 0:
+                        scale = lr_adjust_coeff * math.sqrt(
+                            float(max(orig_rows, orig_cols))
+                        )
+                    else:
+                        scale = max(1.0, orig_rows / orig_cols) ** 0.5
+                    orth_slice = orth_slice * scale
 
-                # Per-entry Magma damping.
-                magma_scale = magma_scales_map.get(id(entry["param"]))
-                if magma_scale is not None:
-                    orth_slice = orth_slice * magma_scale.view(bs, 1, 1).to(
-                        dtype=orth_slice.dtype, device=orth_slice.device
-                    )
-
+                if not orth_slice.is_contiguous():
+                    orth_slice = orth_slice.contiguous()
                 out_params.append(entry["param"])
                 out_deltas.append(orth_slice.reshape(entry["param"].shape))
+
+        for sb_idx, ((_sb_group, _dev, _dt), sub_list) in enumerate(super_buckets.items()):
+            if musa_streams is not None and _dev.type == "musa":
+                with torch.musa.stream(musa_streams[sb_idx % len(musa_streams)]):
+                    _run_super_bucket(_dev, sub_list)
+            else:
+                _run_super_bucket(_dev, sub_list)
 
     def _build_param_routing(self) -> None:
         """
@@ -1734,6 +2142,31 @@ class HybridMuonOptimizer(Optimizer):
         ``factor`` is a 0-dim device tensor (``1 - lr * weight_decay``), so
         the decay follows the learning-rate schedule inside a captured graph.
         """
+        if (
+            TRITON_AVAILABLE
+            and self._use_foreach
+            and len(params) >= 16
+            and params[0].device.type == "musa"
+            and factor.dtype == torch.float32
+            and all(
+                p.dtype == torch.float32 and p.is_contiguous() and (p.data_ptr() & 3) == 0
+                for p in params
+            )
+        ):
+            wd_key = tuple(p.data_ptr() for p in params)
+            cached = _WD_PTR_CACHE.get(wd_key)
+            if cached is None and not torch.musa.is_current_stream_capturing():
+                dev = params[0].device
+                p_ptrs = torch.tensor(wd_key, dtype=torch.int64, device=dev)
+                numels = torch.tensor([p.numel() for p in params], dtype=torch.int64, device=dev)
+                max_blk = (max(p.numel() for p in params) + 1023) // 1024
+                cached = (p_ptrs, numels, max_blk)
+                if len(_WD_PTR_CACHE) < 32:
+                    _WD_PTR_CACHE[wd_key] = cached
+            if cached is not None:
+                p_ptrs, numels, max_blk = cached
+                _mt_wd_ptr_kernel[(len(params), max_blk)](p_ptrs, numels, factor, BLOCK=1024)
+                return
         if self._use_foreach and len(params) > 1:
             torch._foreach_mul_(params, factor)
         else:
@@ -1866,15 +2299,52 @@ class HybridMuonOptimizer(Optimizer):
         """Apply ``p -= lr * delta`` over a route as multi-tensor kernels."""
         if not params:
             return
+        if (
+            TRITON_AVAILABLE
+            and self._use_foreach
+            and len(params) >= 16
+            and params[0].device.type == "musa"
+            and lr_device.dtype == torch.float32
+            and all(
+                p.dtype == torch.float32
+                and d.dtype == torch.float32
+                and p.is_contiguous()
+                and d.is_contiguous()
+                and (p.data_ptr() & 3) == 0
+                and (d.data_ptr() & 3) == 0
+                for p, d in zip(params, deltas, strict=True)
+            )
+        ):
+            cache_key = (
+                tuple(p.data_ptr() for p in params),
+                tuple(d.data_ptr() for d in deltas),
+            )
+            cached = _APPLY_PTR_CACHE.get(cache_key)
+            if cached is None and not torch.musa.is_current_stream_capturing():
+                dev = params[0].device
+                p_ptrs = torch.tensor(cache_key[0], dtype=torch.int64, device=dev)
+                d_ptrs = torch.tensor(cache_key[1], dtype=torch.int64, device=dev)
+                numels = torch.tensor([p.numel() for p in params], dtype=torch.int64, device=dev)
+                max_blk = (max(p.numel() for p in params) + 1023) // 1024
+                cached = (p_ptrs, d_ptrs, numels, max_blk)
+                if len(_APPLY_PTR_CACHE) < 32:
+                    _APPLY_PTR_CACHE[cache_key] = cached
+            if cached is not None:
+                p_ptrs, d_ptrs, numels, max_blk = cached
+                _mt_sub_mul_ptr_kernel[(len(params), max_blk)](
+                    p_ptrs, d_ptrs, numels, lr_device, BLOCK=1024
+                )
+                return
         if self._use_foreach and len(params) > 1:
             groups: dict[torch.dtype, list[int]] = {}
             for i, p in enumerate(params):
                 groups.setdefault(p.dtype, []).append(i)
             for dtype, idxs in groups.items():
-                scaled = torch._foreach_mul([deltas[i] for i in idxs], lr_device)
-                if dtype is not torch.float32:
-                    scaled = [d.to(dtype) for d in scaled]
-                torch._foreach_add_([params[i] for i in idxs], scaled, alpha=-1)
+                dtype_deltas = [deltas[i] for i in idxs]
+                torch._foreach_mul_(dtype_deltas, lr_device)
+                if dtype is not torch.float32 and dtype_deltas[0].dtype != dtype:
+                    dtype_deltas = [d.to(dtype) for d in dtype_deltas]
+                torch._foreach_add_([params[i] for i in idxs], dtype_deltas, alpha=-1)
         else:
             for p, delta in zip(params, deltas, strict=True):
                 p.add_((delta * lr_device).to(p.dtype), alpha=-1)
@@ -2157,6 +2627,7 @@ class HybridMuonOptimizer(Optimizer):
                     "HybridMuon CUDA/MUSA graph capture stream is not initialized"
                 )
             dev_mod.synchronize(device)
+            self._warm_magma_triton_cache(grad_map, device)
             graph = dev_mod.MUSAGraph() if device.type == "musa" else dev_mod.CUDAGraph()
             with dev_mod.graph(
                 graph,
@@ -2241,39 +2712,123 @@ class HybridMuonOptimizer(Optimizer):
 
             # === Step 2. Apply the fused Adam update ===
             if adam_params:
-                if weight_decay > 0 and adam_decay_params:
-                    self._weight_decay_inplace(
-                        adam_decay_params,
-                        1.0 - lr_device * (adam_lr_factor * weight_decay),
+                _adam_triton_done = False
+                if (
+                    TRITON_AVAILABLE
+                    and self._use_foreach
+                    and not self._per_parameter_adam_clock
+                    and len(adam_params) >= 8
+                    and lr_device.device.type == "musa"
+                    and lr_device.dtype == torch.float32
+                    and all(
+                        p.dtype == torch.float32
+                        and g.dtype == torch.float32
+                        and p.is_contiguous()
+                        and g.is_contiguous()
+                        and ea.is_contiguous()
+                        and eas.is_contiguous()
+                        and (p.data_ptr() & 3) == 0
+                        and (g.data_ptr() & 3) == 0
+                        for p, g, ea, eas in zip(
+                            adam_params,
+                            adam_grads_fp32,
+                            adam_exp_avgs,
+                            adam_exp_avg_sqs,
+                            strict=True,
+                        )
                     )
+                ):
+                    decay_set = {id(p) for p in adam_decay_params} if weight_decay > 0 else set()
+                    decay_flags = tuple(1 if id(p) in decay_set else 0 for p in adam_params)
+                    adam_key = (
+                        tuple(p.data_ptr() for p in adam_params),
+                        tuple(g.data_ptr() for g in adam_grads_fp32),
+                        tuple(ea.data_ptr() for ea in adam_exp_avgs),
+                        tuple(eas.data_ptr() for eas in adam_exp_avg_sqs),
+                        decay_flags,
+                    )
+                    cached_adam = _ADAM_PTR_CACHE.get(adam_key)
+                    if cached_adam is None and not torch.musa.is_current_stream_capturing():
+                        dev = lr_device.device
+                        p_ptrs = torch.tensor(adam_key[0], dtype=torch.int64, device=dev)
+                        g_ptrs = torch.tensor(adam_key[1], dtype=torch.int64, device=dev)
+                        ea_ptrs = torch.tensor(adam_key[2], dtype=torch.int64, device=dev)
+                        eas_ptrs = torch.tensor(adam_key[3], dtype=torch.int64, device=dev)
+                        numels = torch.tensor(
+                            [p.numel() for p in adam_params], dtype=torch.int64, device=dev
+                        )
+                        decay_t = torch.tensor(decay_flags, dtype=torch.int32, device=dev)
+                        max_blk = (max(p.numel() for p in adam_params) + 1023) // 1024
+                        cached_adam = (
+                            p_ptrs,
+                            g_ptrs,
+                            ea_ptrs,
+                            eas_ptrs,
+                            numels,
+                            decay_t,
+                            max_blk,
+                        )
+                        if len(_ADAM_PTR_CACHE) < 32:
+                            _ADAM_PTR_CACHE[adam_key] = cached_adam
+                    if cached_adam is not None:
+                        group["beta1_pow_device"].mul_(adam_betas[0])
+                        group["beta2_pow_device"].mul_(adam_betas[1])
+                        p_ptrs, g_ptrs, ea_ptrs, eas_ptrs, numels, decay_t, max_blk = cached_adam
+                        _mt_adam_fused_ptr_kernel[(len(adam_params), max_blk)](
+                            p_ptrs,
+                            g_ptrs,
+                            ea_ptrs,
+                            eas_ptrs,
+                            numels,
+                            decay_t,
+                            lr_device,
+                            group["beta1_pow_device"],
+                            group["beta2_pow_device"],
+                            float(adam_betas[0]),
+                            float(adam_betas[1]),
+                            float(1.0 - adam_betas[0]),
+                            float(1.0 - adam_betas[1]),
+                            float(adam_lr_factor),
+                            float(adam_lr_factor * weight_decay),
+                            float(ADAM_EPS),
+                            BLOCK=1024,
+                        )
+                        _adam_triton_done = True
 
-                if self._per_parameter_adam_clock:
-                    self._update_adam_bias_corrections(
-                        adam_bias_correction1,
-                        adam_bias_correction2,
+                if not _adam_triton_done:
+                    if weight_decay > 0 and adam_decay_params:
+                        self._weight_decay_inplace(
+                            adam_decay_params,
+                            1.0 - lr_device * (adam_lr_factor * weight_decay),
+                        )
+
+                    if self._per_parameter_adam_clock:
+                        self._update_adam_bias_corrections(
+                            adam_bias_correction1,
+                            adam_bias_correction2,
+                            adam_betas[0],
+                            adam_betas[1],
+                        )
+                    else:
+                        group["beta1_pow_device"].mul_(adam_betas[0])
+                        group["beta2_pow_device"].mul_(adam_betas[1])
+
+                    self._adam_update_moments(
+                        adam_exp_avgs,
+                        adam_exp_avg_sqs,
+                        adam_grads_fp32,
                         adam_betas[0],
                         adam_betas[1],
                     )
-                else:
-                    group["beta1_pow_device"].mul_(adam_betas[0])
-                    group["beta2_pow_device"].mul_(adam_betas[1])
-
-                self._adam_update_moments(
-                    adam_exp_avgs,
-                    adam_exp_avg_sqs,
-                    adam_grads_fp32,
-                    adam_betas[0],
-                    adam_betas[1],
-                )
-                self._adam_apply_updates(
-                    adam_params,
-                    adam_exp_avgs,
-                    adam_exp_avg_sqs,
-                    adam_bias_correction1,
-                    adam_bias_correction2,
-                    group,
-                    adam_lr_factor,
-                )
+                    self._adam_apply_updates(
+                        adam_params,
+                        adam_exp_avgs,
+                        adam_exp_avg_sqs,
+                        adam_bias_correction1,
+                        adam_bias_correction2,
+                        group,
+                        adam_lr_factor,
+                    )
 
             # === Step 3. Muon update for matrix parameters ===
             # === Step 3.1. Collect gradients and initialize momentum ===
@@ -2285,7 +2840,7 @@ class HybridMuonOptimizer(Optimizer):
             for entry in route["muon_params"]:
                 p = entry["param"]
                 grad = read_grad(p)
-                if grad is None:
+                if grad is None or grad.numel() == 0:
                     continue
 
                 state = self.state[p]
@@ -2356,16 +2911,21 @@ class HybridMuonOptimizer(Optimizer):
             # Magma and NS dispatches, giving the GPU a denser pipeline.
             magma_scales_map: dict[int, torch.Tensor] = {}
             if magma_muon:
-                for (rows, cols, _, _), bucket_entries in buckets.items():
-                    per_bucket = self._compute_magma_scales_merged(
-                        bucket_entries=bucket_entries,
-                        rows=rows,
-                        cols=cols,
+                if TRITON_AVAILABLE and lr_device.device.type in ("cuda", "musa"):
+                    magma_scales_map = self._compute_magma_scales_triton(
+                        buckets=buckets, device=lr_device.device
                     )
-                    for (entry, _, _, _), sc in zip(
-                        bucket_entries, per_bucket, strict=True
-                    ):
-                        magma_scales_map[id(entry["param"])] = sc
+                if not magma_scales_map:
+                    for (rows, cols, _, _), bucket_entries in buckets.items():
+                        per_bucket = self._compute_magma_scales_merged(
+                            bucket_entries=bucket_entries,
+                            rows=rows,
+                            cols=cols,
+                        )
+                        for (entry, _, _, _), sc in zip(
+                            bucket_entries, per_bucket, strict=True
+                        ):
+                            magma_scales_map[id(entry["param"])] = sc
 
             # === Step 3.6. Newton-Schulz orthogonalization and update ===
             # Split buckets into square (standard NS) and rectangular (Gram NS).
@@ -2392,6 +2952,26 @@ class HybridMuonOptimizer(Optimizer):
             muon_apply_deltas: list[torch.Tensor] = []
 
             # --- 3.6a  Rectangular buckets → column-pad merged Gram NS ---
+            _ns_streams = None
+            if gram_buckets and lr_device.device.type == "musa" and len(gram_buckets) >= 2:
+                _s0 = torch.musa.current_stream(lr_device.device)
+                _ns_ctx = getattr(self, "_musa_ns_stream_ctx", None)
+                if _ns_ctx is None:
+                    _s1 = torch.musa.Stream(device=lr_device.device)
+                    _s2 = torch.musa.Stream(device=lr_device.device)
+                    _ev_f1 = torch.musa.Event()
+                    _ev_f2 = torch.musa.Event()
+                    _ev_j1 = torch.musa.Event()
+                    _ev_j2 = torch.musa.Event()
+                    _ns_ctx = (_s1, _s2, _ev_f1, _ev_f2, _ev_j1, _ev_j2)
+                    self._musa_ns_stream_ctx = _ns_ctx
+                _s1, _s2, _ev_f1, _ev_f2, _ev_j1, _ev_j2 = _ns_ctx
+                _ev_f1.record(_s0)
+                _ev_f2.record(_s0)
+                _s1.wait_event(_ev_f1)
+                _s2.wait_event(_ev_f2)
+                _ns_streams = (_s1, _s2, _s0)
+
             if gram_buckets:
                 self._process_merged_gram_buckets(
                     gram_buckets=gram_buckets,
@@ -2400,59 +2980,134 @@ class HybridMuonOptimizer(Optimizer):
                     magma_scales_map=magma_scales_map,
                     out_params=muon_apply_params,
                     out_deltas=muon_apply_deltas,
+                    musa_streams=_ns_streams,
                 )
 
-            # --- 3.6b  Square buckets → standard / flash NS path ---
+            # --- 3.6b  Square buckets → merged by (device, dtype) when >1 bucket ---
+            sq_by_dev_dtype: dict[
+                tuple[torch.device, torch.dtype],
+                list[tuple[int, int, list[Any]]],
+            ] = {}
             for (rows, cols, _device, _dtype), bucket_entries in square_buckets.items():
-                # scale = coeff * sqrt(max(m, n))  [match-RMS mode]
-                # scale = sqrt(max(1, m/n))        [rectangular mode]
-                if lr_adjust <= 0:
-                    scale = lr_adjust_coeff * math.sqrt(float(max(rows, cols)))
-                else:
-                    scale = max(1.0, rows / cols) ** 0.5
-
-                flat_updates: list[torch.Tensor] = []
-                entry_slices: list[tuple[int, int]] = []
-                offset = 0
-                for entry, update_tensor, _, _ in bucket_entries:
-                    bs = entry["batch_size"]
-                    mat = _reshape_update_to_matrix_batch(update_tensor, bs, rows, cols)
-                    flat_updates.append(mat)
-                    entry_slices.append((offset, bs))
-                    offset += bs
-                all_updates = torch.cat(flat_updates, dim=0)
-
-                # Flash path: triton-accelerated symmetric matmul for single
-                # large matrices (min_dim >= FLASH_MIN_DIM).
-                total_batch = all_updates.size(0)
-                M = min(rows, cols)
-                use_flash = (
-                    not enable_gram
-                    and total_batch == 1
-                    and self._use_flash
-                    and _device.type == "cuda"
-                    and M >= FLASH_MIN_DIM
+                sq_by_dev_dtype.setdefault((_device, _dtype), []).append(
+                    (rows, cols, bucket_entries)
                 )
+
+            for (_device, _dtype), sq_list in sq_by_dev_dtype.items():
+                # Keep flash path for single large square matrix when eligible
+                if len(sq_list) == 1:
+                    rows, cols, bucket_entries = sq_list[0]
+                    total_batch = sum(e["batch_size"] for e, _, _, _ in bucket_entries)
+                    M = min(rows, cols)
+                    use_flash = (
+                        not enable_gram
+                        and total_batch == 1
+                        and self._use_flash
+                        and _device.type == "cuda"
+                        and M >= FLASH_MIN_DIM
+                    )
+                else:
+                    use_flash = False
+
                 if use_flash:
-                    buf1, buf2 = self._get_ns_buffers(M, _device)
+                    rows, cols, bucket_entries = sq_list[0]
+                    flat_updates = [
+                        _reshape_update_to_matrix_batch(
+                            update_tensor, entry["batch_size"], rows, cols
+                        )
+                        for entry, update_tensor, _, _ in bucket_entries
+                    ]
+                    all_updates = torch.cat(flat_updates, dim=0)
+                    buf1, buf2 = self._get_ns_buffers(min(rows, cols), _device)
                     orthogonalized = _flash_newton_schulz_orth(
                         all_updates.squeeze(0), buf1, buf2
                     ).unsqueeze(0)
-                else:
-                    orthogonalized = _batched_newton_schulz_orth(all_updates)
-
-                orthogonalized.mul_(scale)
-
-                for idx, (entry, _, _, _) in enumerate(bucket_entries):
-                    off, bs = entry_slices[idx]
-                    orth_slice = orthogonalized[off : off + bs]
+                    scale = (
+                        lr_adjust_coeff * math.sqrt(float(max(rows, cols)))
+                        if lr_adjust <= 0
+                        else max(1.0, rows / cols) ** 0.5
+                    )
+                    orthogonalized.mul_(scale)
+                    entry = bucket_entries[0][0]
                     magma_scale = magma_scales_map.get(id(entry["param"]))
                     if magma_scale is not None:
-                        orth_slice = orth_slice * magma_scale.view(bs, 1, 1).to(
-                            dtype=orth_slice.dtype,
-                            device=orth_slice.device,
+                        orthogonalized.mul_(
+                            magma_scale.view(entry["batch_size"], 1, 1).to(
+                                dtype=orthogonalized.dtype, device=orthogonalized.device
+                            )
                         )
                     muon_apply_params.append(entry["param"])
+                    muon_apply_deltas.append(
+                        orthogonalized.reshape(entry["param"].shape)
+                    )
+                    continue
+
+                max_m = max(r for r, _, _ in sq_list)
+                flat_updates = []
+                meta_items: list[tuple[Any, int, int, int, float]] = []
+                offset = 0
+                for rows, cols, bucket_entries in sq_list:
+                    scale = (
+                        lr_adjust_coeff * math.sqrt(float(max(rows, cols)))
+                        if lr_adjust <= 0
+                        else max(1.0, rows / cols) ** 0.5
+                    )
+                    pad_w = max_m - rows
+                    for entry, update_tensor, _, _ in bucket_entries:
+                        bs = entry["batch_size"]
+                        mat = _reshape_update_to_matrix_batch(
+                            update_tensor, bs, rows, cols
+                        )
+                        if pad_w > 0:
+                            mat = torch.nn.functional.pad(mat, (0, pad_w, 0, pad_w))
+                        flat_updates.append(mat)
+                        meta_items.append((entry, offset, bs, rows, scale))
+                        offset += bs
+
+                all_updates = torch.cat(flat_updates, dim=0)
+                orthogonalized = _batched_newton_schulz_orth(all_updates)
+
+                # Combine per-entry scale and Magma damping into one broadcast mul_
+                scale_parts: list[torch.Tensor] = []
+                if magma_scales_map and all(
+                    id(item[0]["param"]) in magma_scales_map for item in meta_items
+                ):
+                    for entry, _off, _bs, _r, scale in meta_items:
+                        scale_parts.append(magma_scales_map[id(entry["param"])] * scale)
+                    combined = (
+                        torch.cat(scale_parts, dim=0)
+                        .view(-1, 1, 1)
+                        .to(dtype=orthogonalized.dtype, device=orthogonalized.device)
+                    )
+                    orthogonalized.mul_(combined)
+                    sq_scaled = True
+                elif len(sq_list) == 1:
+                    orthogonalized.mul_(meta_items[0][4])
+                    sq_scaled = False
+                else:
+                    sq_scaled = False
+
+                for entry, off, bs, rows, scale in meta_items:
+                    orth_slice = orthogonalized[off : off + bs, :rows, :rows]
+                    if not sq_scaled:
+                        if len(sq_list) > 1:
+                            orth_slice = orth_slice * scale
+                        magma_scale = magma_scales_map.get(id(entry["param"]))
+                        if magma_scale is not None:
+                            orth_slice = orth_slice * magma_scale.view(bs, 1, 1).to(
+                                dtype=orth_slice.dtype,
+                                device=orth_slice.device,
+                            )
+                    if not orth_slice.is_contiguous():
+                        orth_slice = orth_slice.contiguous()
+                    muon_apply_params.append(entry["param"])
                     muon_apply_deltas.append(orth_slice.reshape(entry["param"].shape))
+
+            if _ns_streams is not None:
+                _s1, _s2, _ev_f1, _ev_f2, _ev_j1, _ev_j2 = self._musa_ns_stream_ctx
+                _ev_j1.record(_s1)
+                _ev_j2.record(_s2)
+                _s0.wait_event(_ev_j1)
+                _s0.wait_event(_ev_j2)
 
             self._apply_param_deltas(muon_apply_params, muon_apply_deltas, lr_device)

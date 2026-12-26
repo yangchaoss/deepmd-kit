@@ -194,17 +194,32 @@ class MatmulPrecisionPolicy:
         None
             Control returns to the caller with the precision in effect.
         """
-        if not torch.cuda.is_available():
+        has_cuda = torch.cuda.is_available()
+        has_musa = hasattr(torch, "musa") and torch.musa.is_available()
+        target = self.train_precision if training else self.eval_precision
+        if not has_cuda and not has_musa:
             yield
             return
         previous = torch.get_float32_matmul_precision()
-        torch.set_float32_matmul_precision(
-            self.train_precision if training else self.eval_precision
+        torch.set_float32_matmul_precision(target)
+        musa_matmul = (
+            getattr(getattr(torch.backends, "musa", None), "matmul", None)
+            if has_musa
+            else None
         )
+        prev_musa_tf32 = (
+            bool(musa_matmul.allow_tf32)
+            if musa_matmul is not None and hasattr(musa_matmul, "allow_tf32")
+            else None
+        )
+        if prev_musa_tf32 is not None:
+            musa_matmul.allow_tf32 = target != "highest"
         try:
             yield
         finally:
             torch.set_float32_matmul_precision(previous)
+            if prev_musa_tf32 is not None:
+                musa_matmul.allow_tf32 = prev_musa_tf32
 
 
 def resolve_best_checkpoint_dir(

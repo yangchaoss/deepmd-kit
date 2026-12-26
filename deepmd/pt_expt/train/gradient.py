@@ -89,7 +89,7 @@ def clip_grad_norm_(
         The global gradient norm before clipping, or a CPU zero when no gradient
         is present.
     """
-    params = [p for p in parameters if p.grad is not None]
+    params = [p for p in parameters if p.grad is not None and p.grad.numel() > 0]
     if not params:
         return torch.zeros((), dtype=_clip_accumulation_dtype(), device="cpu")
     grads = [p.grad for p in params]
@@ -140,10 +140,13 @@ class NonFiniteGradGuard:
         total_norm : torch.Tensor
             The gradient norm returned by :func:`clip_grad_norm_`.
         """
-        nonfinite = ~torch.isfinite(total_norm)
-        if self._nonfinite is not None:
-            nonfinite |= self._nonfinite.to(nonfinite.device)
-        self._nonfinite = nonfinite
+        nonfinite = (total_norm * 0.0).ne(0.0)
+        if self._nonfinite is None:
+            self._nonfinite = nonfinite
+        elif self._nonfinite.device == nonfinite.device:
+            self._nonfinite.logical_or_(nonfinite)
+        else:
+            self._nonfinite.logical_or_(nonfinite.to(self._nonfinite.device))
 
     def raise_if_nonfinite(
         self,
@@ -168,7 +171,7 @@ class NonFiniteGradGuard:
         if self._nonfinite is None:
             return
         diverged = bool(self._nonfinite)
-        self._nonfinite = None
+        self._nonfinite.zero_()
         if diverged:
             raise_nonfinite_gradient_norm(named_parameters())
 

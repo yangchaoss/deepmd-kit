@@ -29,6 +29,33 @@ from typing import (
 import numpy as np
 import torch
 import torch.distributed as dist
+
+_HOST_GLOO_GROUP: Any = None
+
+
+def _object_broadcast_group() -> Any:
+    """Use a host Gloo group for object collectives on accelerator PGs."""
+    global _HOST_GLOO_GROUP
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return None
+    try:
+        backend = str(dist.get_backend()).lower()
+        if "gloo" in backend:
+            return None
+        if _HOST_GLOO_GROUP is None:
+            _HOST_GLOO_GROUP = dist.new_group(backend="gloo")
+        return _HOST_GLOO_GROUP
+    except (RuntimeError, ValueError):
+        return None
+
+
+def _broadcast_object_list_cpu(values: list[Any], *, src: int = 0) -> None:
+    """Broadcast Python objects over Gloo when available, else default PG."""
+    group = _object_broadcast_group()
+    if group is None:
+        dist.broadcast_object_list(values, src=src)
+    else:
+        dist.broadcast_object_list(values, src=src, group=group, device=torch.device("cpu"))
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_model_state_dict,
@@ -720,27 +747,82 @@ def _trace_and_compile(
 
     decomp_table = get_decompositions([torch.ops.aten.silu_backward.default])
 
-    traced_lower = make_fx(
-        fn,
-        tracing_mode=tracing_mode if real_inputs is not None else "symbolic",
-        _allow_non_fake_inputs=True,
-        decomposition_table=decomp_table,
-    )(
-        ext_coord,
-        ext_atype,
-        ext_spin,
-        nlist,
-        mapping,
-        fparam,
-        aparam,
-        charge_spin,
-        *task_buf_vals_trace,
-    )
+    with _musa_traceable_fp64_where():
+        traced_lower = make_fx(
+            fn,
+            tracing_mode=tracing_mode if real_inputs is not None else "symbolic",
+            _allow_non_fake_inputs=True,
+            decomposition_table=decomp_table,
+        )(
+            ext_coord,
+            ext_atype,
+            ext_spin,
+            nlist,
+            mapping,
+            fparam,
+            aparam,
+            charge_spin,
+            *task_buf_vals_trace,
+        )
 
     return (
         _finalize_compiled_lower(traced_lower, compile_opts),
         task_buf_order,
     )
+
+
+from contextlib import (
+    contextmanager,
+)
+
+
+@contextmanager
+def _musa_traceable_fp64_where():
+    """Replace musa_compat's untraced fp64 primitive.where with pure ATen ops during make_fx."""
+    if DEVICE.type != "musa":
+        yield
+        return
+    try:
+        import array_api_compat.torch as xp_t
+    except ImportError:
+        yield
+        return
+    orig_where = xp_t.where
+    if orig_where is torch.where:
+        yield
+        return
+
+    def _traced_where(condition: Any, first: Any, second: Any) -> Any:
+        exemplar = next((v for v in (first, second) if isinstance(v, torch.Tensor)), None)
+        if (
+            exemplar is not None
+            and exemplar.device.type == "musa"
+            and exemplar.dtype == torch.float64
+            and all(
+                not isinstance(v, torch.Tensor)
+                or (v.device == exemplar.device and v.dtype == torch.float64)
+                for v in (first, second)
+            )
+        ):
+            f_t = (
+                first
+                if isinstance(first, torch.Tensor)
+                else torch.as_tensor(first, device=exemplar.device, dtype=torch.float64)
+            )
+            s_t = (
+                second
+                if isinstance(second, torch.Tensor)
+                else torch.as_tensor(second, device=exemplar.device, dtype=torch.float64)
+            )
+            c_b = condition.to(torch.bool)
+            return f_t * c_b.to(torch.float64) + s_t * (~c_b).to(torch.float64)
+        return orig_where(condition, first, second)
+
+    xp_t.where = _traced_where
+    try:
+        yield
+    finally:
+        xp_t.where = orig_where
 
 
 def _finalize_compiled_lower(
@@ -1100,29 +1182,30 @@ def _trace_and_compile_graph(
 
     decomp_table = get_decompositions([torch.ops.aten.silu_backward.default])
 
-    traced_lower = make_fx(
-        fn,
-        tracing_mode=tracing_mode if real_inputs is not None else "symbolic",
-        _allow_non_fake_inputs=True,
-        decomposition_table=decomp_table,
-    )(
-        s_atype,
-        s_n_node,
-        s_n_local,
-        s_edge_index,
-        s_edge_vec,
-        s_edge_mask,
-        s_destination_order,
-        s_destination_row_ptr,
-        s_source_order,
-        s_source_row_ptr,
-        s_fparam,
-        s_aparam,
-        s_charge_spin,
-        s_spin,
-        *s_topology_vals,
-        *task_buf_vals_trace,
-    )
+    with _musa_traceable_fp64_where():
+        traced_lower = make_fx(
+            fn,
+            tracing_mode=tracing_mode if real_inputs is not None else "symbolic",
+            _allow_non_fake_inputs=True,
+            decomposition_table=decomp_table,
+        )(
+            s_atype,
+            s_n_node,
+            s_n_local,
+            s_edge_index,
+            s_edge_vec,
+            s_edge_mask,
+            s_destination_order,
+            s_destination_row_ptr,
+            s_source_order,
+            s_source_row_ptr,
+            s_fparam,
+            s_aparam,
+            s_charge_spin,
+            s_spin,
+            *s_topology_vals,
+            *task_buf_vals_trace,
+        )
 
     # The per-frame virial reduction scatters E edges into the (nf, 3, 3) virial
     # via an atomic_add; inductor's CPU vectorizer asserts on that scatter's
@@ -3161,18 +3244,27 @@ class Trainer(AbstractTrainer):
         in place and therefore leaves no module to unwrap.
         """
         local_rank = None
-        if DEVICE.type == "cuda":
+        if DEVICE.type in ("cuda", "musa"):
             from deepmd.pt_expt.utils.env import (
                 LOCAL_RANK,
             )
 
             local_rank = LOCAL_RANK
-            torch.cuda.set_device(local_rank)
+            getattr(torch, DEVICE.type).set_device(local_rank)
 
         if not self.sharding.shards_parameters:
             # Multi-task uses only one fitting_net per step, so unused
             # parameters exist in the graph. Single-task doesn't need this.
-            kwargs: dict[str, Any] = {"find_unused_parameters": self.multi_task}
+            branch_params = [
+                {id(p) for p in model.parameters()}
+                for model in self._unwrapped().model.values()
+            ] if self.multi_task else []
+            has_branch_private_params = bool(branch_params) and any(
+                ids != set.intersection(*branch_params) for ids in branch_params
+            )
+            kwargs: dict[str, Any] = {
+                "find_unused_parameters": has_branch_private_params
+            }
             if local_rank is not None:
                 kwargs |= {"device_ids": [local_rank], "output_device": local_rank}
             self.wrapper = torch.nn.parallel.DistributedDataParallel(
@@ -3284,7 +3376,7 @@ class Trainer(AbstractTrainer):
 
             def broadcast_failure(failed: bool) -> bool:
                 holder = [failed if self.rank == 0 else False]
-                dist.broadcast_object_list(holder, src=0, device=DEVICE)
+                _broadcast_object_list_cpu(holder, src=0)
                 return bool(holder[0])
 
             synchronize_failure = broadcast_failure
@@ -3318,7 +3410,7 @@ class Trainer(AbstractTrainer):
         if not self.is_distributed:
             return value
         holder = [value]
-        dist.broadcast_object_list(holder, src=0, device=DEVICE)
+        _broadcast_object_list_cpu(holder, src=0)
         return holder[0]
 
     # ------------------------------------------------------------------
@@ -3762,8 +3854,11 @@ class Trainer(AbstractTrainer):
 
         cur_lr_sched = self.scheduler.get_last_lr()[0]
         if engine_result is None:
-            _model_m = self.wrapper.model[task_key]
+            _unwrapped = self.wrapper.module if self.is_distributed else self.wrapper
+            _model_m = _unwrapped.model[task_key]
             _use_musa_graph = (
+                not self.is_distributed
+                and
                 DEVICE.type == "musa"
                 and __import__("os").environ.get("DP_MUSA_USE_INDUCTOR", "0") != "1"
                 and isinstance(_model_m, _CompiledModel)
@@ -3782,6 +3877,17 @@ class Trainer(AbstractTrainer):
                     runner = MusaGraphStepRunner(_trace_and_compile_graph)
                     self._musa_graph_runner = runner
                 with torch.musa.stream(get_global_musa_stream()):
+                    _prev_ev = getattr(self, "_musa_step_event", None)
+                    _opt_graph = getattr(self, "_musa_clip_opt_graph", None)
+                    _extra_lr_t = None
+                    if (
+                        _opt_graph is not None
+                        and not self.sharding.shards_parameters
+                        and len(self.optimizer.param_groups) == 1
+                        and self.optimizer.param_groups[0].get("lr_device") is not None
+                        and float(self.optimizer.param_groups[0]["lr"]) == float(cur_lr_sched)
+                    ):
+                        _extra_lr_t = self.optimizer.param_groups[0]["lr_device"]
                     loss, more_loss = runner.run_step(
                         self.wrapper,
                         task_key,
@@ -3789,7 +3895,10 @@ class Trainer(AbstractTrainer):
                         label_dict,
                         cur_lr_sched,
                         prefetched=_prefetched,
+                        extra_lr_tensor=_extra_lr_t,
                     )
+                    if _extra_lr_t is not None and _opt_graph is not None:
+                        _opt_graph._lr_pre_synced_val = float(cur_lr_sched)
                     _opt_handled = False
                     if (
                         not self.sharding.shards_parameters
@@ -3819,28 +3928,42 @@ class Trainer(AbstractTrainer):
                         self._optimizer_step()
                     if self.model_ema is not None:
                         self.model_ema.update(self.model)
-                if (
-                    step >= 1
-                    and step + 1 < self.num_steps
-                    and self.training_engine is None
-                    and __import__("os").environ.get("DP_MUSA_ASYNC_PREP", "1") != "0"
-                ):
-                    from deepmd.pt_expt.train.async_prep import AsyncPrepPrefetcher
-
-                    _prefetchers = getattr(self, "_musa_prefetchers", None)
-                    if _prefetchers is None:
-                        _prefetchers = {}
-                        self._musa_prefetchers = _prefetchers
-                    _prefetcher = _prefetchers.get(task_key)
-                    if _prefetcher is None:
-                        _prefetcher = AsyncPrepPrefetcher(DEVICE)
-                        _prefetchers[task_key] = _prefetcher
-                    _prefetcher.submit_async(
-                        _model_m.original_model,
-                        lambda: self.get_data(
-                            is_train=True, task_key=task_key, to_device=False
-                        ),
+                    if _prev_ev is not None:
+                        _prev_ev.synchronize()
+                    _step_ev = getattr(self, "_musa_step_event", None)
+                    if _step_ev is None:
+                        _step_ev = torch.musa.Event()
+                        self._musa_step_event = _step_ev
+                    _step_ev.record(get_global_musa_stream())
+                    _disp_step = step == 0 or (
+                        self.disp_freq > 0 and (step + 1) % self.disp_freq == 0
                     )
+                    _save_step = self.save_freq > 0 and (step + 1) % self.save_freq == 0
+                    if _disp_step or _save_step or step + 1 >= self.num_steps:
+                        _step_ev.synchronize()
+                    if (
+                        step >= 1
+                        and step + 1 < self.num_steps
+                        and not _disp_step
+                        and self.training_engine is None
+                        and __import__("os").environ.get("DP_MUSA_ASYNC_PREP", "1") != "0"
+                    ):
+                        from deepmd.pt_expt.train.async_prep import AsyncPrepPrefetcher
+
+                        _prefetchers = getattr(self, "_musa_prefetchers", None)
+                        if _prefetchers is None:
+                            _prefetchers = {}
+                            self._musa_prefetchers = _prefetchers
+                        _prefetcher = _prefetchers.get(task_key)
+                        if _prefetcher is None:
+                            _prefetcher = AsyncPrepPrefetcher(DEVICE)
+                            _prefetchers[task_key] = _prefetcher
+                        _prefetcher.submit_async(
+                            _model_m.original_model,
+                            lambda: self.get_data(
+                                is_train=True, task_key=task_key, to_device=False
+                            ),
+                        )
                 return TrainStepResult(
                     task_key=task_key,
                     step=step,

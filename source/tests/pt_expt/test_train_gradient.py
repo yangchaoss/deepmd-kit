@@ -161,6 +161,14 @@ class TestNonFiniteGradGuard(unittest.TestCase):
         guard.update(torch.tensor(1.0, device="cpu"))
         guard.raise_if_nonfinite(self._named(1.0))
 
+    def test_reset_preserves_flag_storage(self) -> None:
+        guard = NonFiniteGradGuard()
+        guard.update(torch.tensor(1.0))
+        flag = guard._nonfinite
+        guard.raise_if_nonfinite(self._named(1.0))
+        self.assertIs(guard._nonfinite, flag)
+        self.assertFalse(bool(flag))
+
 
 if __name__ == "__main__":
     unittest.main()

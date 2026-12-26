@@ -456,8 +456,10 @@ class DescrptDPA4(DescrptDPA4DP):
         device.
         """
         enabled = self.use_amp if self.training else self.use_amp_infer
-        if enabled and x.device.type == "cuda":
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+        if enabled and x.device.type in ("cuda", "musa"):
+            with torch.autocast(
+                device_type=x.device.type, dtype=torch.bfloat16, enabled=True
+            ):
                 return super()._forward_blocks(x, *args, **kwargs)
         return super()._forward_blocks(x, *args, **kwargs)
 
