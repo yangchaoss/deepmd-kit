@@ -78,11 +78,11 @@ def test_array_api_scatter_helpers_handle_noncontiguous_inputs(device: str) -> N
         array_api.xp_scatter_sum,
     )
 
-    target = torch.arange(15, dtype=torch.float64).reshape(3, 5).t().to(device)
-    index_storage = torch.tensor([0, 9, 2, 9, 1, 8, 3, 7], dtype=torch.int64)
-    indices = index_storage[::2].to(device)
-    value_storage = torch.arange(24, dtype=torch.float64).reshape(3, 8)
-    values = value_storage[:, ::2].t().to(device)
+    target = torch.arange(15, dtype=torch.float64).to(device).reshape(3, 5).t()
+    index_storage = torch.tensor([0, 9, 2, 9, 1, 8, 3, 7], dtype=torch.int64).to(device)
+    indices = index_storage[::2]
+    value_storage = torch.arange(24, dtype=torch.float64).to(device).reshape(3, 8)
+    values = value_storage[:, ::2].t()
     assert not target.is_contiguous()
     assert not indices.is_contiguous()
     assert not values.is_contiguous()
@@ -93,7 +93,18 @@ def test_array_api_scatter_helpers_handle_noncontiguous_inputs(device: str) -> N
     actual_add = xp_add_at(target, indices, values)
     torch.testing.assert_close(actual_add.cpu(), expected_add.cpu(), rtol=0, atol=0)
 
-    max_target = torch.full((3, 5), -torch.inf, dtype=torch.float64).t().to(device)
+    perm_source = torch.arange(2 * 3 * 4, dtype=torch.float64).to(device).reshape(2, 3, 4)
+    perm_values = perm_source.permute(1, 0, 2)
+    perm_dest = torch.zeros((3, 2, 4), dtype=torch.float64, device=device)
+    perm_idx = torch.tensor([2, 0, 1], dtype=torch.int64, device=device)
+    assert not perm_values.is_contiguous()
+    expected_perm = torch.index_add(
+        perm_dest.cpu(), 0, perm_idx.cpu(), perm_values.cpu().contiguous()
+    )
+    actual_perm = xp_add_at(perm_dest, perm_idx, perm_values)
+    torch.testing.assert_close(actual_perm.cpu(), expected_perm.cpu(), rtol=0, atol=0)
+
+    max_target = torch.full((3, 5), -torch.inf, dtype=torch.float64, device=device).t()
     expected_max = torch.scatter_reduce(
         max_target.cpu().contiguous(),
         0,
@@ -105,13 +116,13 @@ def test_array_api_scatter_helpers_handle_noncontiguous_inputs(device: str) -> N
     actual_max = xp_maximum_at(max_target, indices, values)
     torch.testing.assert_close(actual_max.cpu(), expected_max.cpu(), rtol=0, atol=0)
 
-    scatter_target = torch.arange(15, dtype=torch.float64).reshape(3, 5).t().to(device)
-    scatter_src_storage = torch.arange(24, dtype=torch.float64).reshape(3, 8)
-    scatter_src = scatter_src_storage[:, ::2].t().to(device)
+    scatter_target = torch.arange(15, dtype=torch.float64).to(device).reshape(3, 5).t()
+    scatter_src_storage = torch.arange(24, dtype=torch.float64).to(device).reshape(3, 8)
+    scatter_src = scatter_src_storage[:, ::2].t()
     scatter_index_storage = torch.tensor(
         [[0, 1, 2, 3], [4, 0, 1, 2], [3, 4, 0, 1]], dtype=torch.int64
-    )
-    scatter_index = scatter_index_storage.t().to(device)
+    ).to(device)
+    scatter_index = scatter_index_storage.t()
     assert not scatter_target.is_contiguous()
     assert not scatter_src.is_contiguous()
     assert not scatter_index.is_contiguous()
