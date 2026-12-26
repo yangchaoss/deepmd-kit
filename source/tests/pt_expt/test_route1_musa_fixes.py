@@ -198,4 +198,3 @@ def test_scalar_write_arg_pack_handles_zero_one_and_two_items() -> None:
     tree = ast.parse(source)
     assert "int(sp0)" in source
     assert "int(sv0)" in source
-
