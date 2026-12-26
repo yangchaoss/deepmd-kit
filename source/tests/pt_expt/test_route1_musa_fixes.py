@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import __future__
 import os
 import sys
 import types
@@ -17,6 +18,143 @@ ROOT = Path(__file__).resolve().parents[3]
 
 def _source(relative: str) -> str:
     return (ROOT / relative).read_text()
+
+
+def _scatter_devices() -> list[str]:
+    devices = ["cpu"]
+    if hasattr(torch, "musa") and torch.musa.is_available():
+        devices.append("musa")
+    return devices
+
+
+def _array_api_module():
+    try:
+        from deepmd.dpmodel import array_api
+
+        return array_api
+    except ModuleNotFoundError:
+        pass
+    # Load this utility without polluting sys.modules when deepmd.lib is absent
+    # in source-only CPU test environments.
+    name = "_test_dpmodel_array_api"
+    if name in sys.modules:
+        return sys.modules[name]
+    saved = {k: sys.modules.get(k) for k in ("deepmd.dpmodel", "deepmd.dpmodel.common")}
+    try:
+        package = types.ModuleType("deepmd.dpmodel")
+        package.__path__ = [str(ROOT / "deepmd/dpmodel")]
+        common = types.ModuleType("deepmd.dpmodel.common")
+        common.to_numpy_array = lambda value: value
+        sys.modules["deepmd.dpmodel"] = package
+        sys.modules["deepmd.dpmodel.common"] = common
+        module = types.ModuleType(name)
+        module.__file__ = str(ROOT / "deepmd/dpmodel/array_api.py")
+        source = (ROOT / "deepmd/dpmodel/array_api.py").read_text().replace(
+            "Array = np.ndarray | Any", "Array = Any"
+        )
+        code = compile(
+            source,
+            module.__file__,
+            "exec",
+            flags=__future__.annotations.compiler_flag,
+        )
+        exec(code, module.__dict__)
+        sys.modules[name] = module
+        return module
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+
+@pytest.mark.parametrize("device", _scatter_devices())
+def test_array_api_scatter_helpers_handle_noncontiguous_inputs(device: str) -> None:
+    array_api = _array_api_module()
+    xp_add_at, xp_maximum_at, xp_scatter_sum = (
+        array_api.xp_add_at,
+        array_api.xp_maximum_at,
+        array_api.xp_scatter_sum,
+    )
+
+    target = torch.arange(15, dtype=torch.float64).reshape(3, 5).t().to(device)
+    index_storage = torch.tensor([0, 9, 2, 9, 1, 8, 3, 7], dtype=torch.int64)
+    indices = index_storage[::2].to(device)
+    value_storage = torch.arange(24, dtype=torch.float64).reshape(3, 8)
+    values = value_storage[:, ::2].t().to(device)
+    assert not target.is_contiguous()
+    assert not indices.is_contiguous()
+    assert not values.is_contiguous()
+
+    expected_add = torch.index_add(
+        target.cpu().contiguous(), 0, indices.cpu().contiguous(), values.cpu().contiguous()
+    )
+    actual_add = xp_add_at(target, indices, values)
+    torch.testing.assert_close(actual_add.cpu(), expected_add.cpu(), rtol=0, atol=0)
+
+    max_target = torch.full((3, 5), -torch.inf, dtype=torch.float64).t().to(device)
+    expected_max = torch.scatter_reduce(
+        max_target.cpu().contiguous(),
+        0,
+        indices.cpu().reshape(-1, 1).expand_as(values.cpu()).contiguous(),
+        values.cpu().contiguous(),
+        reduce="amax",
+        include_self=True,
+    )
+    actual_max = xp_maximum_at(max_target, indices, values)
+    torch.testing.assert_close(actual_max.cpu(), expected_max.cpu(), rtol=0, atol=0)
+
+    scatter_target = torch.arange(15, dtype=torch.float64).reshape(3, 5).t().to(device)
+    scatter_src_storage = torch.arange(24, dtype=torch.float64).reshape(3, 8)
+    scatter_src = scatter_src_storage[:, ::2].t().to(device)
+    scatter_index_storage = torch.tensor(
+        [[0, 1, 2, 3], [4, 0, 1, 2], [3, 4, 0, 1]], dtype=torch.int64
+    )
+    scatter_index = scatter_index_storage.t().to(device)
+    assert not scatter_target.is_contiguous()
+    assert not scatter_src.is_contiguous()
+    assert not scatter_index.is_contiguous()
+    expected_scatter = torch.scatter_add(
+        scatter_target.cpu().contiguous(),
+        0,
+        scatter_index.cpu().contiguous(),
+        scatter_src.cpu().contiguous(),
+    )
+    actual_scatter = xp_scatter_sum(scatter_target, 0, scatter_index, scatter_src)
+    torch.testing.assert_close(actual_scatter.cpu(), expected_scatter.cpu(), rtol=0, atol=0)
+
+
+def test_xp_add_at_accepts_permuted_rank_kernel_values() -> None:
+    xp_add_at = _array_api_module().xp_add_at
+
+    source = torch.arange(2 * 3 * 4, dtype=torch.float64).reshape(2, 3, 4)
+    values = torch.permute(source, (1, 0, 2))
+    destination = torch.zeros((3, 2, 4), dtype=source.dtype)
+    indices = torch.tensor([2, 0, 1], dtype=torch.int64)
+    expected = torch.index_add(destination, 0, indices, values)
+    actual = xp_add_at(destination, indices, values)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_musa_scatter_helpers_contiguous_inputs_before_torch_ops() -> None:
+    tree = ast.parse(_source("deepmd/dpmodel/array_api.py"))
+    expected = {
+        "xp_add_at": ("index_add", {"x", "indices", "values"}),
+        "xp_scatter_sum": ("scatter_add", {"input", "index", "src"}),
+        "xp_maximum_at": ("scatter_reduce", {"x", "index", "values"}),
+    }
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for name, (operation, tensors) in expected.items():
+        function_source = ast.get_source_segment(_source("deepmd/dpmodel/array_api.py"), functions[name])
+        assert 'device.type == "musa"' in function_source
+        for tensor in tensors:
+            assert f"{tensor}.contiguous()" in function_source
+        assert f"torch.{operation}(" in function_source
 
 
 def test_dpa4_descriptors_enable_autocast_on_cuda_and_musa() -> None:

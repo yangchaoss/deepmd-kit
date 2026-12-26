@@ -284,6 +284,8 @@ def xp_scatter_sum(input: Array, dim: int, index: Array, src: Array) -> Array:
         # PyTorch: use scatter_add (non-mutating version) for better performance
         import torch
 
+        if input.device.type == "musa":
+            input, index, src = input.contiguous(), index.contiguous(), src.contiguous()
         return torch.scatter_add(input, dim, index, src)
 
     # Generic array_api implementation (works for JAX, NumPy, array-api-strict, etc.)
@@ -355,6 +357,12 @@ def xp_add_at(x: Array, indices: Array, values: Array) -> Array:
         # PyTorch: use index_add (non-mutating version)
         import torch
 
+        if x.device.type == "musa":
+            x, indices, values = (
+                x.contiguous(),
+                indices.contiguous(),
+                values.contiguous(),
+            )
         return torch.index_add(x, 0, indices, values)
     elif getattr(xp, "__name__", "") == "deepmd._vendors.ndtensorflow":
         import tensorflow as tf
@@ -438,6 +446,12 @@ def xp_maximum_at(x: Array, indices: Array, values: Array) -> Array:
         import torch
 
         index = indices.reshape([-1] + [1] * (values.ndim - 1)).expand_as(values)
+        if x.device.type == "musa":
+            x, index, values = (
+                x.contiguous(),
+                index.contiguous(),
+                values.contiguous(),
+            )
         return torch.scatter_reduce(
             x, 0, index, values, reduce="amax", include_self=True
         )
