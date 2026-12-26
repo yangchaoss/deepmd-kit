@@ -32,7 +32,11 @@ import torch
 from deepmd.dpmodel.common import (
     NativeOP,
 )
-from deepmd.dpmodel.descriptor.dpa4_nn.radial import RadialMLP as RadialMLPDP
+from deepmd.dpmodel.descriptor.dpa4_nn.radial import (
+    C3CutoffEnvelope as C3CutoffEnvelopeDP,
+    RadialBasis as RadialBasisDP,
+    RadialMLP as RadialMLPDP,
+)
 from deepmd.pt_expt.common import (
     register_dpmodel_mapping,
     torch_module,
@@ -78,6 +82,42 @@ class RadialMLP(RadialMLPDP):
         return _ScalarActivation(self.activation_function)
 
 
-# Build the torch-native RadialMLP wherever the dpmodel one is assigned in the
+@torch_module
+class C3CutoffEnvelope(C3CutoffEnvelopeDP):
+    """C3CutoffEnvelope with fused Triton fwd+bwd1+bwd2 on MUSA."""
+
+    def forward(self, dst: torch.Tensor) -> torch.Tensor:
+        if dst.device.type == "musa" and dst.dtype == torch.float32:
+            try:
+                from deepmd_musa_ext.triton_radial import fused_c3_envelope
+
+                return fused_c3_envelope(dst, self.rcut, self.p)
+            except ImportError:
+                pass
+        return self.call(dst)
+
+
+@torch_module
+class RadialBasis(RadialBasisDP):
+    """RadialBasis with fused Triton Bessel+C3 fwd+bwd1+bwd2 on MUSA."""
+
+    def forward(self, r: torch.Tensor) -> torch.Tensor:
+        if (
+            r.device.type == "musa"
+            and r.dtype == torch.float32
+            and self.basis_family == "bessel"
+        ):
+            try:
+                from deepmd_musa_ext.triton_radial import fused_radial_bessel
+
+                return fused_radial_bessel(r, self.adam_freqs, self.rcut, self.exponent)
+            except ImportError:
+                pass
+        return self.call(r)
+
+
+# Build the torch-native wrappers wherever the dpmodel ones are assigned in the
 # auto-wrapped descriptor tree (e.g. ``DescrptDPA4.radial_embedding``).
 register_dpmodel_mapping(RadialMLPDP, lambda v: RadialMLP.deserialize(v.serialize()))
+register_dpmodel_mapping(C3CutoffEnvelopeDP, lambda v: C3CutoffEnvelope.deserialize(v.serialize()))
+register_dpmodel_mapping(RadialBasisDP, lambda v: RadialBasis.deserialize(v.serialize()))

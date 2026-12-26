@@ -237,23 +237,37 @@ def patch_inductor_autotune_benchmark_tolerance() -> None:
     AlgorithmSelectorCache._dp_benchmark_tolerance_patched = True
 
 
-def check_compile_torch_version() -> None:
+def check_compile_torch_version(
+    minimum_version: tuple[int, int] | None = None,
+) -> None:
     """Fail fast when ``torch.compile`` is requested on an unsupported PyTorch.
+
+    Parameters
+    ----------
+    minimum_version
+        When set, accept every release at or above this major/minor version
+        instead of applying the default validated-release allowlist.
 
     Raises
     ------
     RuntimeError
-        If the running PyTorch release is absent from
-        :data:`SUPPORTED_COMPILE_TORCH`.
+        If the running PyTorch release is unsupported by the selected policy.
     """
-    if _torch_release() not in SUPPORTED_COMPILE_TORCH:
+    release = _torch_release()
+    if minimum_version is not None:
+        if release >= minimum_version:
+            return
+        supported = f">= {minimum_version[0]}.{minimum_version[1]}"
+    elif release not in SUPPORTED_COMPILE_TORCH:
         supported = ", ".join(
             f"{major}.{minor}.x" for major, minor in SUPPORTED_COMPILE_TORCH
         )
-        raise RuntimeError(
-            f"deepmd `torch.compile` support requires PyTorch {supported}; "
-            f"found torch {torch.__version__}."
-        )
+    else:
+        return
+    raise RuntimeError(
+        f"deepmd `torch.compile` support requires PyTorch {supported}; "
+        f"found torch {torch.__version__}."
+    )
 
 
 def is_prime(n: int) -> bool:

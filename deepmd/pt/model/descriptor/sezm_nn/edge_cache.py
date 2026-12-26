@@ -849,20 +849,26 @@ def _build_standard_edge_index(
     if mapping is None:
         # Neighbor indices are already local indices in [0, nloc).
         src_local = neighbor_ext
+        if nall > nloc:
+            src_ok = src_local < nloc
+            if not bool(src_ok.all()):
+                frame_idx = frame_idx[src_ok]
+                center_local = center_local[src_ok]
+                neighbor_ext = neighbor_ext[src_ok]
+                src_local = src_local[src_ok]
     else:
         # Map extended index -> local index for each frame.
         # mapping_flat packs (nf, nall), so frame k uses offset k * nall.
         mapping_flat = mapping.reshape(-1)
         src_local = mapping_flat.index_select(0, frame_idx * nall + neighbor_ext)
-
-    src_ok = (src_local >= 0) & (src_local < nloc)
-    if not bool(src_ok.all()):
-        # Drop edges that map outside the local range, e.g. broken mapping
-        # or ghost-only neighbors.
-        frame_idx = frame_idx[src_ok]
-        center_local = center_local[src_ok]
-        neighbor_ext = neighbor_ext[src_ok]
-        src_local = src_local[src_ok]
+        src_ok = (src_local >= 0) & (src_local < nloc)
+        if not bool(src_ok.all()):
+            # Drop edges that map outside the local range, e.g. broken mapping
+            # or ghost-only neighbors.
+            frame_idx = frame_idx[src_ok]
+            center_local = center_local[src_ok]
+            neighbor_ext = neighbor_ext[src_ok]
+            src_local = src_local[src_ok]
 
     if src_local.numel() == 0:
         empty = torch.empty(0, dtype=torch.long, device=nlist.device)

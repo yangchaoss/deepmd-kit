@@ -292,6 +292,17 @@ class SwiGLU(NativeOP):
     """Point-wise SwiGLU on the last feature axis."""
 
     def call(self, inputs: Any) -> Any:
+        if (
+            getattr(getattr(inputs, "device", None), "type", None) == "musa"
+            and inputs.shape[-1] >= 16
+            and inputs.shape[-1] % 2 == 0
+        ):
+            try:
+                from deepmd_musa_ext.triton_swiglu import triton_swiglu
+
+                return triton_swiglu(inputs)
+            except Exception:
+                pass
         # torch.chunk(inputs, 2, dim=-1): the first half takes ceil(C/2) elements.
         nc = (inputs.shape[-1] + 1) // 2
         gate = inputs[..., :nc]

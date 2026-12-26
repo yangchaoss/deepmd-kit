@@ -29,6 +29,33 @@ from typing import (
 import numpy as np
 import torch
 import torch.distributed as dist
+
+_HOST_GLOO_GROUP: Any = None
+
+
+def _object_broadcast_group() -> Any:
+    """Use a host Gloo group for object collectives on accelerator PGs."""
+    global _HOST_GLOO_GROUP
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return None
+    try:
+        backend = str(dist.get_backend()).lower()
+        if "gloo" in backend:
+            return None
+        if _HOST_GLOO_GROUP is None:
+            _HOST_GLOO_GROUP = dist.new_group(backend="gloo")
+        return _HOST_GLOO_GROUP
+    except (RuntimeError, ValueError):
+        return None
+
+
+def _broadcast_object_list_cpu(values: list[Any], *, src: int = 0) -> None:
+    """Broadcast Python objects over Gloo when available, else default PG."""
+    group = _object_broadcast_group()
+    if group is None:
+        dist.broadcast_object_list(values, src=src)
+    else:
+        dist.broadcast_object_list(values, src=src, group=group, device=torch.device("cpu"))
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
     get_model_state_dict,
@@ -659,7 +686,28 @@ def _trace_and_compile(
     # then calling _next_safe_prime to find the first prime that doesn't collide
     # with any of them -- catching internal dims like g2_dim/axis_neuron/
     # attn_head without a hardcoded list.  Add the dense-path dims on top.
-    _forbidden = _forbidden_dims_from_model(model, task_buf_vals_trace)
+    if real_inputs is not None:
+        (
+            s_atype,
+            s_n_node,
+            s_n_local,
+            s_edge_index,
+            s_edge_vec,
+            s_edge_mask,
+            s_destination_order,
+            s_destination_row_ptr,
+            s_source_order,
+            s_source_row_ptr,
+            s_fparam,
+            s_aparam,
+            s_charge_spin,
+            s_spin,
+            *s_topology_vals,
+        ) = real_inputs
+        n_topology_vals = len(s_topology_vals)
+        tracing_mode = "real"
+    else:
+        _forbidden = _forbidden_dims_from_model(model, task_buf_vals_trace)
     # Also add the real nloc and nall so trace_nf never aliases them.
     _forbidden.add(int(ext_coord.shape[1]))  # nall
     _forbidden.add(int(ext_atype.shape[1]))  # nall (same tensor, defensive)
@@ -699,22 +747,23 @@ def _trace_and_compile(
 
     decomp_table = get_decompositions([torch.ops.aten.silu_backward.default])
 
-    traced_lower = make_fx(
-        fn,
-        tracing_mode="symbolic",
-        _allow_non_fake_inputs=True,
-        decomposition_table=decomp_table,
-    )(
-        ext_coord,
-        ext_atype,
-        ext_spin,
-        nlist,
-        mapping,
-        fparam,
-        aparam,
-        charge_spin,
-        *task_buf_vals_trace,
-    )
+    with _musa_traceable_fp64_where():
+        traced_lower = make_fx(
+            fn,
+            tracing_mode=tracing_mode if real_inputs is not None else "symbolic",
+            _allow_non_fake_inputs=True,
+            decomposition_table=decomp_table,
+        )(
+            ext_coord,
+            ext_atype,
+            ext_spin,
+            nlist,
+            mapping,
+            fparam,
+            aparam,
+            charge_spin,
+            *task_buf_vals_trace,
+        )
 
     return (
         _finalize_compiled_lower(traced_lower, compile_opts),
@@ -722,10 +771,65 @@ def _trace_and_compile(
     )
 
 
+from contextlib import (
+    contextmanager,
+)
+
+
+@contextmanager
+def _musa_traceable_fp64_where():
+    """Replace musa_compat's untraced fp64 primitive.where with pure ATen ops during make_fx."""
+    if DEVICE.type != "musa":
+        yield
+        return
+    try:
+        import array_api_compat.torch as xp_t
+    except ImportError:
+        yield
+        return
+    orig_where = xp_t.where
+    if orig_where is torch.where:
+        yield
+        return
+
+    def _traced_where(condition: Any, first: Any, second: Any) -> Any:
+        exemplar = next((v for v in (first, second) if isinstance(v, torch.Tensor)), None)
+        if (
+            exemplar is not None
+            and exemplar.device.type == "musa"
+            and exemplar.dtype == torch.float64
+            and all(
+                not isinstance(v, torch.Tensor)
+                or (v.device == exemplar.device and v.dtype == torch.float64)
+                for v in (first, second)
+            )
+        ):
+            f_t = (
+                first
+                if isinstance(first, torch.Tensor)
+                else torch.as_tensor(first, device=exemplar.device, dtype=torch.float64)
+            )
+            s_t = (
+                second
+                if isinstance(second, torch.Tensor)
+                else torch.as_tensor(second, device=exemplar.device, dtype=torch.float64)
+            )
+            c_b = condition.to(torch.bool)
+            return f_t * c_b.to(torch.float64) + s_t * (~c_b).to(torch.float64)
+        return orig_where(condition, first, second)
+
+    xp_t.where = _traced_where
+    try:
+        yield
+    finally:
+        xp_t.where = orig_where
+
+
 def _finalize_compiled_lower(
     traced_lower: "torch.fx.GraphModule",
     compile_opts: dict[str, Any] | None,
     extra_options: dict[str, Any] | None = None,
+    skip_post_passes: bool = False,
 ) -> torch.nn.Module:
     """Shared post-``make_fx`` tail: strip detach, rebuild, inductor-compile.
 
@@ -747,6 +851,30 @@ def _finalize_compiled_lower(
     # left by erase_node(), which can cause segfaults during dynamo re-trace.
     traced_lower = _rebuild_graph_module(traced_lower)
 
+    # On MUSA (PrivateUse1), Inductor codegen is 4-5x slower than executing the
+    # make_fx GraphModule directly (NO_INDUCTOR). Move any CPU-baked tensor
+    # constants onto DEVICE so MUSAGraph capture never sees H2D _to_copy ops.
+    if DEVICE.type == "musa" and __import__("os").environ.get("DP_MUSA_USE_INDUCTOR", "0") != "1":
+        for attr_name in dir(traced_lower):
+            if attr_name.startswith("_tensor_constant"):
+                val = getattr(traced_lower, attr_name, None)
+                if torch.is_tensor(val) and val.device.type == "cpu":
+                    setattr(traced_lower, attr_name, val.to(DEVICE))
+        if not skip_post_passes:
+            try:
+                from deepmd_musa_ext.selective_fusion import apply_selective_inductor_fusion
+
+                traced_lower, _n_fused = apply_selective_inductor_fusion(traced_lower)
+            except ImportError:
+                pass
+            try:
+                from deepmd_musa_ext.fx_musa_opt import rewrite_fx_for_musa
+
+                traced_lower = rewrite_fx_for_musa(traced_lower)
+            except ImportError:
+                pass
+        return traced_lower
+
     # This is the common boundary immediately before every pt_expt
     # ``torch.compile`` call. Applying the idempotent process-global patches
     # here leaves eager-only imports untouched while still preceding all
@@ -763,7 +891,7 @@ def _finalize_compiled_lower(
     return torch.compile(
         traced_lower,
         backend="inductor",
-        dynamic=True,
+        dynamic=(DEVICE.type != "musa"),
         options=inductor_options,
     )
 
@@ -776,6 +904,9 @@ def _trace_and_compile_graph(
     spin: torch.Tensor | None,
     compile_opts: dict[str, Any] | None = None,
     task_buffers: dict[str, torch.Tensor] | None = None,
+    real_inputs: tuple[Any, ...] | None = None,
+    topology_names: tuple[str, ...] = (),
+    skip_post_passes: bool = False,
 ) -> tuple[torch.nn.Module, tuple[str, ...]]:
     """Symbolic-trace ``forward_common_lower_graph`` and inductor-compile it.
 
@@ -860,96 +991,117 @@ def _trace_and_compile_graph(
     # They are chosen as collision-free primes vs every parameter/buffer dim
     # (see _forbidden_dims_from_model) plus charge_spin.
     # ------------------------------------------------------------------
-    _forbidden = _forbidden_dims_from_model(model, task_buf_vals_trace)
-    if charge_spin is not None and charge_spin.shape[-1] > 1:
-        _forbidden.add(int(charge_spin.shape[-1]))
+    if real_inputs is not None:
+        (
+            s_atype,
+            s_n_node,
+            s_n_local,
+            s_edge_index,
+            s_edge_vec,
+            s_edge_mask,
+            s_destination_order,
+            s_destination_row_ptr,
+            s_source_order,
+            s_source_row_ptr,
+            s_fparam,
+            s_aparam,
+            s_charge_spin,
+            s_spin,
+            *s_topology_vals,
+        ) = real_inputs
+        n_topology_vals = len(s_topology_vals)
+        tracing_mode = "real"
+    else:
+        _forbidden = _forbidden_dims_from_model(model, task_buf_vals_trace)
+        if charge_spin is not None and charge_spin.shape[-1] > 1:
+            _forbidden.add(int(charge_spin.shape[-1]))
 
-    trace_nf = _next_safe_prime(5, _forbidden)
-    # nloc such that N = trace_nf * nloc is collision-free (and != trace_nf).
-    nloc_trace = 7
-    while (trace_nf * nloc_trace) in (_forbidden | {trace_nf}):
-        nloc_trace += 1
-    trace_N = trace_nf * nloc_trace
+        trace_nf = _next_safe_prime(5, _forbidden)
+        # nloc such that N = trace_nf * nloc is collision-free (and != trace_nf).
+        nloc_trace = 7
+        while (trace_nf * nloc_trace) in (_forbidden | {trace_nf}):
+            nloc_trace += 1
+        trace_N = trace_nf * nloc_trace
 
-    # The positional input order is shared with .pt2 export (serialization.py).
-    # Training uses the runtime precision, device, and optional-input presence;
-    # its graph builders omit the CSR metadata carried by deployment inputs.
-    from deepmd.pt_expt.utils.serialization import (
-        build_synthetic_graph_inputs,
-        build_synthetic_topologies,
-        check_graph_trace_torch_version,
-        count_synthetic_graph_edges,
-    )
+        # The positional input order is shared with .pt2 export (serialization.py).
+        # Training uses the runtime precision, device, and optional-input presence;
+        # its graph builders omit the CSR metadata carried by deployment inputs.
+        from deepmd.pt_expt.utils.serialization import (
+            build_synthetic_graph_inputs,
+            build_synthetic_topologies,
+            check_graph_trace_torch_version,
+            count_synthetic_graph_edges,
+        )
 
-    check_graph_trace_torch_version(model)
+        check_graph_trace_torch_version(model)
 
-    # Static edge capacity: derived from the ACTUAL edge count of the
-    # synthetic trace system (the carry-all builder is sel-free; a
-    # sel-derived estimate overflows whenever the real degree exceeds sel),
-    # then prime-padded to stay distinct from nf and N.  ``+ 2`` keeps at
-    # least two masked padding rows so the padded-tail branch is traced.
-    # Trace on the MODEL's device, not the global ``DEVICE``: make_fx keeps the
-    # real model parameters (``_allow_non_fake_inputs``), so the synthetic trace
-    # inputs must live where the model does. A CUDA training run keeps the model
-    # on ``DEVICE`` (these match), but callers that trace a CPU-placed model
-    # (e.g. the graph .pt2/export path, which moves the model to CPU to dodge a
-    # CUDA autograd-stream limitation) would otherwise mix a CPU model with
-    # CUDA inputs and fail only on a GPU host.
-    _trace_device = next(model.parameters()).device
-    e_real = count_synthetic_graph_edges(
-        model,
-        nframes=trace_nf,
-        nloc=nloc_trace,
-        dtype=GLOBAL_PT_FLOAT_PRECISION,
-        device=_trace_device,
-    )
-    e_max = _next_safe_prime(e_real + 2, _forbidden | {trace_nf, trace_N})
-    sample = build_synthetic_graph_inputs(
-        model,
-        e_max=e_max,
-        nframes=trace_nf,
-        nloc=nloc_trace,
-        dtype=GLOBAL_PT_FLOAT_PRECISION,
-        device=_trace_device,
-        want_fparam=fparam is not None,
-        want_aparam=aparam is not None,
-        want_charge_spin=charge_spin is not None,
-        want_spin=spin is not None,
-        canonicalize=False,
-    )
-    (
-        s_atype,
-        s_n_node,
-        s_n_local,
-        s_edge_index,
-        s_edge_vec,
-        s_edge_mask,
-        s_destination_order,
-        s_destination_row_ptr,
-        s_source_order,
-        s_source_row_ptr,
-        *s_conditioning,
-    ) = sample
-    # The synthetic native-spin ABI puts spin before the optional conditioning
-    # tensors, while forward_common_lower_graph takes it after them.
-    s_spin = s_conditioning.pop(0) if spin is not None else None
-    s_fparam, s_aparam, s_charge_spin = s_conditioning
-    # The dynamic axes of the topologies take sample lengths distinct from the
-    # other three and from the CSR offsets.
-    s_topologies = build_synthetic_topologies(
-        model,
-        trace_N,
-        _next_safe_prime(
-            e_max + 2, _forbidden | {trace_nf, trace_N, trace_N + 1, e_max}
-        ),
-        dtype=GLOBAL_PT_FLOAT_PRECISION,
-        device=_trace_device,
-        nframes=trace_nf,
-        forbidden=_forbidden | {e_max},
-    )
-    topology_names = tuple(s_topologies)
-    s_topology_vals = flatten_topologies(s_topologies)
-    n_topology_vals = len(s_topology_vals)
+        # Static edge capacity: derived from the ACTUAL edge count of the
+        # synthetic trace system (the carry-all builder is sel-free; a
+        # sel-derived estimate overflows whenever the real degree exceeds sel),
+        # then prime-padded to stay distinct from nf and N.  ``+ 2`` keeps at
+        # least two masked padding rows so the padded-tail branch is traced.
+        # Trace on the MODEL's device, not the global ``DEVICE``: make_fx keeps the
+        # real model parameters (``_allow_non_fake_inputs``), so the synthetic trace
+        # inputs must live where the model does. A CUDA training run keeps the model
+        # on ``DEVICE`` (these match), but callers that trace a CPU-placed model
+        # (e.g. the graph .pt2/export path, which moves the model to CPU to dodge a
+        # CUDA autograd-stream limitation) would otherwise mix a CPU model with
+        # CUDA inputs and fail only on a GPU host.
+        _trace_device = next(model.parameters()).device
+        e_real = count_synthetic_graph_edges(
+            model,
+            nframes=trace_nf,
+            nloc=nloc_trace,
+            dtype=GLOBAL_PT_FLOAT_PRECISION,
+            device=_trace_device,
+        )
+        e_max = _next_safe_prime(e_real + 2, _forbidden | {trace_nf, trace_N})
+        sample = build_synthetic_graph_inputs(
+            model,
+            e_max=e_max,
+            nframes=trace_nf,
+            nloc=nloc_trace,
+            dtype=GLOBAL_PT_FLOAT_PRECISION,
+            device=_trace_device,
+            want_fparam=fparam is not None,
+            want_aparam=aparam is not None,
+            want_charge_spin=charge_spin is not None,
+            want_spin=spin is not None,
+            canonicalize=False,
+        )
+        (
+            s_atype,
+            s_n_node,
+            s_n_local,
+            s_edge_index,
+            s_edge_vec,
+            s_edge_mask,
+            s_destination_order,
+            s_destination_row_ptr,
+            s_source_order,
+            s_source_row_ptr,
+            *s_conditioning,
+        ) = sample
+        # The synthetic native-spin ABI puts spin before the optional conditioning
+        # tensors, while forward_common_lower_graph takes it after them.
+        s_spin = s_conditioning.pop(0) if spin is not None else None
+        s_fparam, s_aparam, s_charge_spin = s_conditioning
+        # The dynamic axes of the topologies take sample lengths distinct from the
+        # other three and from the CSR offsets.
+        s_topologies = build_synthetic_topologies(
+            model,
+            trace_N,
+            _next_safe_prime(
+                e_max + 2, _forbidden | {trace_nf, trace_N, trace_N + 1, e_max}
+            ),
+            dtype=GLOBAL_PT_FLOAT_PRECISION,
+            device=_trace_device,
+            nframes=trace_nf,
+            forbidden=_forbidden | {e_max},
+        )
+        topology_names = tuple(s_topologies)
+        s_topology_vals = flatten_topologies(s_topologies)
+        n_topology_vals = len(s_topology_vals)
 
     def fn(
         atype: torch.Tensor,
@@ -1030,29 +1182,30 @@ def _trace_and_compile_graph(
 
     decomp_table = get_decompositions([torch.ops.aten.silu_backward.default])
 
-    traced_lower = make_fx(
-        fn,
-        tracing_mode="symbolic",
-        _allow_non_fake_inputs=True,
-        decomposition_table=decomp_table,
-    )(
-        s_atype,
-        s_n_node,
-        s_n_local,
-        s_edge_index,
-        s_edge_vec,
-        s_edge_mask,
-        s_destination_order,
-        s_destination_row_ptr,
-        s_source_order,
-        s_source_row_ptr,
-        s_fparam,
-        s_aparam,
-        s_charge_spin,
-        s_spin,
-        *s_topology_vals,
-        *task_buf_vals_trace,
-    )
+    with _musa_traceable_fp64_where():
+        traced_lower = make_fx(
+            fn,
+            tracing_mode=tracing_mode if real_inputs is not None else "symbolic",
+            _allow_non_fake_inputs=True,
+            decomposition_table=decomp_table,
+        )(
+            s_atype,
+            s_n_node,
+            s_n_local,
+            s_edge_index,
+            s_edge_vec,
+            s_edge_mask,
+            s_destination_order,
+            s_destination_row_ptr,
+            s_source_order,
+            s_source_row_ptr,
+            s_fparam,
+            s_aparam,
+            s_charge_spin,
+            s_spin,
+            *s_topology_vals,
+            *task_buf_vals_trace,
+        )
 
     # The per-frame virial reduction scatters E edges into the (nf, 3, 3) virial
     # via an atomic_add; inductor's CPU vectorizer asserts on that scatter's
@@ -1064,6 +1217,7 @@ def _trace_and_compile_graph(
             traced_lower,
             compile_opts,
             extra_options={"cpp.simdlen": 0},
+            skip_post_passes=skip_post_passes,
         ),
         task_buf_order,
     )
@@ -1108,6 +1262,7 @@ class _CompiledModel(torch.nn.Module):
         # duplicates of the real weights) into every checkpoint, once per
         # compiled mode.  Keyed by the ``self.training`` flag they serve.
         self._compiled_lower_by_mode: dict[bool, torch.nn.Module] = {}
+        self._compiled_lower_by_shape: dict[tuple[Any, ...], torch.nn.Module] = {}
         # ``(attributes, start time)`` of a graph whose Inductor compile the
         # next call will trigger; see :meth:`_report_pending_compile`.
         self._pending_compile: tuple[str, float] | None = None
@@ -1725,25 +1880,6 @@ class _CompiledModel(torch.nn.Module):
             pair_excl=pair_excl,
         )
 
-        # Lazy compile of the GRAPH lower (cached per structure key and mode).
-        compiled_lower = self._compiled_lower_by_mode.get(self.training)
-        if compiled_lower is None:
-            compiled_lower, buf_order = self._compiled_lower_for(
-                "neighbor-graph",
-                lambda: _trace_and_compile_graph(
-                    _model,
-                    fparam,
-                    aparam,
-                    charge_spin,
-                    spin,
-                    task_buffers=self._task_buffers,
-                    compile_opts=self._compile_opts,
-                ),
-            )
-            self._compiled_lower_by_mode[self.training] = compiled_lower
-            self._task_buf_order = buf_order
-            self._task_buf_args = None
-
         # Feed a detached, grad-enabled edge_vec leaf: the traced graph's internal
         # ``edge_vec.detach()`` is stripped by ``_strip_saved_tensor_detach`` (as
         # for the dense ext_coord leaf), so the force backward roots at this input.
@@ -1755,6 +1891,78 @@ class _CompiledModel(torch.nn.Module):
         # The topologies enter as their fields, the geometry of every one a
         # further leaf.
         topology_vals = flatten_topologies(releaf_topologies(topologies))
+
+        # Lazy compile of the GRAPH lower (cached per structure key and mode,
+        # or per real shape on MUSA where tracing_mode="real" + NO_INDUCTOR is used).
+        if DEVICE.type == "musa":
+            from deepmd.pt_expt.train.musa_graph_step import (
+                _edge_bucket,
+                pad_neighbor_graph_edges,
+            )
+
+            e_bucket = _edge_bucket(int(ng.edge_vec.shape[0]))
+            ng = pad_neighbor_graph_edges(ng, e_bucket)
+            edge_vec = ng.edge_vec.detach().requires_grad_(True)
+            shape_key = (
+                self.training,
+                int(ng.n_node.shape[0]),
+                int(atype_flat.shape[0]),
+                int(ng.edge_vec.shape[0]),
+            )
+            compiled_lower = self._compiled_lower_by_shape.get(shape_key)
+            if compiled_lower is None:
+                real_inputs = (
+                    atype_flat,
+                    ng.n_node,
+                    ng.n_node,
+                    ng.edge_index,
+                    edge_vec,
+                    ng.edge_mask,
+                    ng.destination_order,
+                    ng.destination_row_ptr,
+                    ng.source_order,
+                    ng.source_row_ptr,
+                    fparam,
+                    aparam,
+                    charge_spin,
+                    spin,
+                    *topology_vals,
+                )
+                compiled_lower, buf_order = self._compiled_lower_for(
+                    "neighbor-graph",
+                    lambda: _trace_and_compile_graph(
+                        _model,
+                        fparam,
+                        aparam,
+                        charge_spin,
+                        spin,
+                        task_buffers=self._task_buffers,
+                        compile_opts=self._compile_opts,
+                        real_inputs=real_inputs,
+                        topology_names=tuple(topologies),
+                    ),
+                )
+                self._compiled_lower_by_shape[shape_key] = compiled_lower
+                self._task_buf_order = buf_order
+                self._task_buf_args = None
+        else:
+            compiled_lower = self._compiled_lower_by_mode.get(self.training)
+            if compiled_lower is None:
+                compiled_lower, buf_order = self._compiled_lower_for(
+                    "neighbor-graph",
+                    lambda: _trace_and_compile_graph(
+                        _model,
+                        fparam,
+                        aparam,
+                        charge_spin,
+                        spin,
+                        task_buffers=self._task_buffers,
+                        compile_opts=self._compile_opts,
+                    ),
+                )
+                self._compiled_lower_by_mode[self.training] = compiled_lower
+                self._task_buf_order = buf_order
+                self._task_buf_args = None
 
         if self._task_buf_order:
             task_buf_vals: tuple = self._task_buffer_args()
@@ -2481,12 +2689,22 @@ class Trainer(AbstractTrainer):
         weight_decay = float(optimizer_params["weight_decay"])
 
         if opt_type in ("Adam", "AdamW"):
+            opt_kwargs: dict[str, Any] = {
+                "lr": initial_lr,
+                "betas": adam_betas,
+                "eps": float(optimizer_params["adam_eps"]),
+                "weight_decay": weight_decay,
+            }
+            if (
+                DEVICE.type == "musa"
+                and not self.sharding.shards_parameters
+                and __import__("os").environ.get("DP_MUSA_OPT_GRAPH", "1") != "0"
+            ):
+                opt_kwargs["capturable"] = True
+                opt_kwargs["foreach"] = True
             self.optimizer = self._create_optimizer(
                 torch.optim.Adam if opt_type == "Adam" else torch.optim.AdamW,
-                lr=initial_lr,
-                betas=adam_betas,
-                eps=float(optimizer_params["adam_eps"]),
-                weight_decay=weight_decay,
+                **opt_kwargs,
             )
         else:
             adam_patterns = adam_route_patterns(self.models.values())
@@ -2544,7 +2762,7 @@ class Trainer(AbstractTrainer):
 
         # torch.compile -------------------------------------------------------
         if self.enable_compile:
-            check_compile_torch_version()
+            check_compile_torch_version(minimum_version=(2, 9))
             compile_opts = training_params.get("compile_options", {})
             if compile_opts:
                 log.info("torch.compile options: %s", compile_opts)
@@ -2830,6 +3048,7 @@ class Trainer(AbstractTrainer):
         self,
         is_train: bool = True,
         task_key: str = "Default",
+        to_device: bool = True,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Fetch a batch and split into input / label dicts.
 
@@ -2870,21 +3089,33 @@ class Trainer(AbstractTrainer):
             ):
                 input_dict.pop(opt_key)
 
-        # Convert numpy values to torch tensors.
+        # Convert numpy values to torch tensors (cast on CPU and pin for async H2D).
+        use_pinned = DEVICE.type in ("cuda", "musa")
+        np_float_dtype = (
+            np.float32 if GLOBAL_PT_FLOAT_PRECISION == torch.float32 else np.float64
+        )
         for dd in (input_dict, label_dict):
             for key, val in dd.items():
                 if val is None:
                     continue
                 if isinstance(val, np.ndarray):
-                    if np.issubdtype(val.dtype, np.integer):
-                        dd[key] = torch.from_numpy(val).to(DEVICE)
+                    if not np.issubdtype(val.dtype, np.integer) and val.dtype != np_float_dtype:
+                        val = val.astype(np_float_dtype, copy=False)
+                    t = torch.from_numpy(np.ascontiguousarray(val))
+                    if to_device:
+                        if use_pinned:
+                            try:
+                                t = t.pin_memory()
+                            except Exception:
+                                pass
+                        dd[key] = t.to(DEVICE, non_blocking=use_pinned)
                     else:
-                        dd[key] = torch.from_numpy(val).to(
-                            dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
-                        )
+                        dd[key] = t
                 elif isinstance(val, (float, np.bool_)):
                     dd[key] = torch.tensor(
-                        float(val), dtype=GLOBAL_PT_FLOAT_PRECISION, device=DEVICE
+                        float(val),
+                        dtype=GLOBAL_PT_FLOAT_PRECISION,
+                        device=DEVICE if to_device else "cpu",
                     )
         # requires_grad on coord for force computation via autograd
         if "coord" in input_dict and input_dict["coord"] is not None:
@@ -3013,18 +3244,27 @@ class Trainer(AbstractTrainer):
         in place and therefore leaves no module to unwrap.
         """
         local_rank = None
-        if DEVICE.type == "cuda":
+        if DEVICE.type in ("cuda", "musa"):
             from deepmd.pt_expt.utils.env import (
                 LOCAL_RANK,
             )
 
             local_rank = LOCAL_RANK
-            torch.cuda.set_device(local_rank)
+            getattr(torch, DEVICE.type).set_device(local_rank)
 
         if not self.sharding.shards_parameters:
             # Multi-task uses only one fitting_net per step, so unused
             # parameters exist in the graph. Single-task doesn't need this.
-            kwargs: dict[str, Any] = {"find_unused_parameters": self.multi_task}
+            branch_params = [
+                {id(p) for p in model.parameters()}
+                for model in self._unwrapped().model.values()
+            ] if self.multi_task else []
+            has_branch_private_params = bool(branch_params) and any(
+                ids != set.intersection(*branch_params) for ids in branch_params
+            )
+            kwargs: dict[str, Any] = {
+                "find_unused_parameters": has_branch_private_params
+            }
             if local_rank is not None:
                 kwargs |= {"device_ids": [local_rank], "output_device": local_rank}
             self.wrapper = torch.nn.parallel.DistributedDataParallel(
@@ -3136,7 +3376,7 @@ class Trainer(AbstractTrainer):
 
             def broadcast_failure(failed: bool) -> bool:
                 holder = [failed if self.rank == 0 else False]
-                dist.broadcast_object_list(holder, src=0, device=DEVICE)
+                _broadcast_object_list_cpu(holder, src=0)
                 return bool(holder[0])
 
             synchronize_failure = broadcast_failure
@@ -3170,7 +3410,7 @@ class Trainer(AbstractTrainer):
         if not self.is_distributed:
             return value
         holder = [value]
-        dist.broadcast_object_list(holder, src=0, device=DEVICE)
+        _broadcast_object_list_cpu(holder, src=0)
         return holder[0]
 
     # ------------------------------------------------------------------
@@ -3445,6 +3685,8 @@ class Trainer(AbstractTrainer):
 
     def _close_data_systems(self) -> None:
         """Release asynchronous data pipelines owned by this trainer."""
+        for _pf in getattr(self, "_musa_prefetchers", {}).values():
+            _pf.close()
         closed: set[int] = set()
         for data_by_task in (
             self.training_data_by_task,
@@ -3534,10 +3776,22 @@ class Trainer(AbstractTrainer):
         """Run one pt_expt optimizer step."""
         task_key = task.key
         engine_result = None
+        _prefetched = None
         if self.training_engine is None:
             # Keep the default/off path in its established operation order.
-            self.optimizer.zero_grad(set_to_none=True)
-            input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
+            if getattr(self, "_skip_next_zero_grad", False):
+                self._skip_next_zero_grad = False
+            else:
+                self.optimizer.zero_grad(set_to_none=True)
+            _prefetchers = getattr(self, "_musa_prefetchers", None)
+            _prefetcher = _prefetchers.get(task_key) if _prefetchers is not None else None
+            if _prefetcher is not None and _prefetcher.has_pending():
+                from deepmd.pt_expt.train.musa_graph_step import get_global_musa_stream
+
+                _prefetched = _prefetcher.consume(get_global_musa_stream())
+                input_dict, label_dict = _prefetched.input_dict, _prefetched.label_dict
+            else:
+                input_dict, label_dict = self.get_data(is_train=True, task_key=task_key)
         else:
             # Support checks see the exact sampled batch but run before any
             # optimizer or model state is changed. Native fallback then reuses
@@ -3600,6 +3854,134 @@ class Trainer(AbstractTrainer):
 
         cur_lr_sched = self.scheduler.get_last_lr()[0]
         if engine_result is None:
+            _unwrapped = self.wrapper.module if self.is_distributed else self.wrapper
+            _model_m = _unwrapped.model[task_key]
+            _use_musa_graph = (
+                not self.is_distributed
+                and
+                DEVICE.type == "musa"
+                and __import__("os").environ.get("DP_MUSA_USE_INDUCTOR", "0") != "1"
+                and isinstance(_model_m, _CompiledModel)
+                and input_dict.get("n_node") is None
+                and model_uses_graph_lower(_model_m.original_model)
+            )
+            if _use_musa_graph:
+                from deepmd.pt_expt.train.musa_graph_step import (
+                    MusaClipOptZeroGraph,
+                    MusaGraphStepRunner,
+                    get_global_musa_stream,
+                )
+
+                runner = getattr(self, "_musa_graph_runner", None)
+                if runner is None:
+                    runner = MusaGraphStepRunner(_trace_and_compile_graph)
+                    self._musa_graph_runner = runner
+                with torch.musa.stream(get_global_musa_stream()):
+                    _prev_ev = getattr(self, "_musa_step_event", None)
+                    _opt_graph = getattr(self, "_musa_clip_opt_graph", None)
+                    _extra_lr_t = None
+                    if (
+                        _opt_graph is not None
+                        and not self.sharding.shards_parameters
+                        and len(self.optimizer.param_groups) == 1
+                        and self.optimizer.param_groups[0].get("lr_device") is not None
+                        and float(self.optimizer.param_groups[0]["lr"]) == float(cur_lr_sched)
+                    ):
+                        _extra_lr_t = self.optimizer.param_groups[0]["lr_device"]
+                    loss, more_loss = runner.run_step(
+                        self.wrapper,
+                        task_key,
+                        input_dict,
+                        label_dict,
+                        cur_lr_sched,
+                        prefetched=_prefetched,
+                        extra_lr_tensor=_extra_lr_t,
+                    )
+                    if _extra_lr_t is not None and _opt_graph is not None:
+                        _opt_graph._lr_pre_synced_val = float(cur_lr_sched)
+                    _opt_handled = False
+                    if (
+                        not self.sharding.shards_parameters
+                        and __import__("os").environ.get("DP_MUSA_OPT_GRAPH", "1") != "0"
+                    ):
+                        _opt_graph = getattr(self, "_musa_clip_opt_graph", None)
+                        if _opt_graph is None:
+                            _opt_graph = MusaClipOptZeroGraph(
+                                self.optimizer,
+                                self.scheduler,
+                                self.gradient_max_norm,
+                                self.nonfinite_grad_guard,
+                            )
+                            self._musa_clip_opt_graph = _opt_graph
+                        _opt_handled = _opt_graph.step(self.wrapper)
+                        if _opt_handled:
+                            self._skip_next_zero_grad = True
+                    if not _opt_handled:
+                        if self.gradient_max_norm > 0.0:
+                            self.nonfinite_grad_guard.update(
+                                clip_grad_norm_(
+                                    self.wrapper.parameters(),
+                                    self.gradient_max_norm,
+                                    stable=not self.sharding.shards_parameters,
+                                )
+                            )
+                        self._optimizer_step()
+                    if self.model_ema is not None:
+                        self.model_ema.update(self.model)
+                    if _prev_ev is not None:
+                        _prev_ev.synchronize()
+                    _step_ev = getattr(self, "_musa_step_event", None)
+                    if _step_ev is None:
+                        _step_ev = torch.musa.Event()
+                        self._musa_step_event = _step_ev
+                    _step_ev.record(get_global_musa_stream())
+                    _disp_step = step == 0 or (
+                        self.disp_freq > 0 and (step + 1) % self.disp_freq == 0
+                    )
+                    _save_step = self.save_freq > 0 and (step + 1) % self.save_freq == 0
+                    if _disp_step or _save_step or step + 1 >= self.num_steps:
+                        _step_ev.synchronize()
+                    if (
+                        step >= 1
+                        and step + 1 < self.num_steps
+                        and not _disp_step
+                        and self.training_engine is None
+                        and __import__("os").environ.get("DP_MUSA_ASYNC_PREP", "1") != "0"
+                    ):
+                        from deepmd.pt_expt.train.async_prep import AsyncPrepPrefetcher
+
+                        _prefetchers = getattr(self, "_musa_prefetchers", None)
+                        if _prefetchers is None:
+                            _prefetchers = {}
+                            self._musa_prefetchers = _prefetchers
+                        _prefetcher = _prefetchers.get(task_key)
+                        if _prefetcher is None:
+                            _prefetcher = AsyncPrepPrefetcher(DEVICE)
+                            _prefetchers[task_key] = _prefetcher
+                        _prefetcher.submit_async(
+                            _model_m.original_model,
+                            lambda: self.get_data(
+                                is_train=True, task_key=task_key, to_device=False
+                            ),
+                        )
+                return TrainStepResult(
+                    task_key=task_key,
+                    step=step,
+                    train_results=(
+                        {
+                            key: value.detach() if torch.is_tensor(value) else value
+                            for key, value in more_loss.items()
+                            if "l2_" not in key
+                        }
+                        if self.metric_accumulator is not None
+                        else {}
+                    ),
+                    payload={
+                        "loss": loss,
+                        "more_loss": more_loss,
+                        "cur_lr_sched": cur_lr_sched,
+                    },
+                )
             _model_pred, loss, more_loss = self.wrapper(
                 **input_dict,
                 cur_lr=cur_lr_sched,

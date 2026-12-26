@@ -412,36 +412,62 @@ def build_neighbor_graph(
     )
     extended_coord = xp.reshape(extended_coord, (nf, -1, 3))
     nall = extended_coord.shape[1]
-    # all center-neighbor displacements: (nf, nloc, nall, 3) = ext[j] - center[i]
     centers = extended_coord[:, :nloc, :]
-    diff = extended_coord[:, None, :, :] - centers[:, :, None, :]
-    dist = xp.linalg.vector_norm(diff, axis=-1)  # (nf, nloc, nall)
-    # per-slot (nf, nloc, nall) index grids
-    ff_grid = xp.broadcast_to(
-        xp.reshape(xp.arange(nf, dtype=xp.int64, device=dev), (nf, 1, 1)),
-        (nf, nloc, nall),
-    )
-    i_grid = xp.broadcast_to(
-        xp.reshape(xp.arange(nloc, dtype=xp.int64, device=dev), (1, nloc, 1)),
-        (nf, nloc, nall),
-    )
-    j_grid = xp.broadcast_to(
-        xp.reshape(xp.arange(nall, dtype=xp.int64, device=dev), (1, 1, nall)),
-        (nf, nloc, nall),
-    )
-    # keep neighbors within rcut, dropping: the self extended atom (i==j; a periodic
-    # IMAGE of i has j!=i and is kept), virtual neighbors, and virtual centers.
-    not_self = j_grid != i_grid
-    vir_nei = xp.broadcast_to((extended_atype < 0)[:, None, :], (nf, nloc, nall))
-    vir_cen = xp.broadcast_to((atype < 0)[:, :, None], (nf, nloc, nall))
-    keep_mask = (
-        (dist <= rcut) & not_self & xp.logical_not(vir_nei) & xp.logical_not(vir_cen)
-    )
-    keep = xp.reshape(xp.nonzero(xp.reshape(keep_mask, (-1,)))[0], (-1,))
-    ff_k = xp.take(xp.reshape(ff_grid, (-1,)), keep, axis=0)
-    dst_local = xp.take(xp.reshape(i_grid, (-1,)), keep, axis=0)  # local center
-    j_ext = xp.take(xp.reshape(j_grid, (-1,)), keep, axis=0)  # extended neighbor
-    edge_vec = xp.take(xp.reshape(diff, (nf * nloc * nall, 3)), keep, axis=0)
+    if array_api_compat.is_torch_array(coord) and dev.type in ("musa", "cuda"):
+        import torch
+
+        c_f32 = centers.float()
+        e_f32 = extended_coord.float()
+        c_sq = (c_f32 * c_f32).sum(dim=-1, keepdim=True)
+        e_sq = (e_f32 * e_f32).sum(dim=-1).unsqueeze(1)
+        dist_sq = c_sq + e_sq - 2.0 * torch.bmm(c_f32, e_f32.transpose(1, 2))
+        margin = rcut + 1e-2
+        keep_mask = dist_sq <= (margin * margin)
+        eye_nloc = torch.eye(nloc, dtype=torch.bool, device=dev)
+        keep_mask[:, :, :nloc].masked_fill_(eye_nloc.unsqueeze(0), False)
+        if bool((extended_atype < 0).any()):
+            keep_mask &= (extended_atype >= 0).unsqueeze(1)
+            keep_mask &= (atype >= 0).unsqueeze(2)
+        nz = torch.nonzero(keep_mask, as_tuple=False)
+        ff_k = nz[:, 0]
+        dst_local = nz[:, 1]
+        j_ext = nz[:, 2]
+        edge_vec = extended_coord[ff_k, j_ext] - centers[ff_k, dst_local]
+        exact = torch.linalg.vector_norm(edge_vec, dim=-1) <= rcut
+        ff_k = ff_k[exact]
+        dst_local = dst_local[exact]
+        j_ext = j_ext[exact]
+        edge_vec = edge_vec[exact]
+    else:
+        # all center-neighbor displacements: (nf, nloc, nall, 3) = ext[j] - center[i]
+        diff = extended_coord[:, None, :, :] - centers[:, :, None, :]
+        dist = xp.linalg.vector_norm(diff, axis=-1)  # (nf, nloc, nall)
+        # per-slot (nf, nloc, nall) index grids
+        ff_grid = xp.broadcast_to(
+            xp.reshape(xp.arange(nf, dtype=xp.int64, device=dev), (nf, 1, 1)),
+            (nf, nloc, nall),
+        )
+        i_grid = xp.broadcast_to(
+            xp.reshape(xp.arange(nloc, dtype=xp.int64, device=dev), (1, nloc, 1)),
+            (nf, nloc, nall),
+        )
+        j_grid = xp.broadcast_to(
+            xp.reshape(xp.arange(nall, dtype=xp.int64, device=dev), (1, 1, nall)),
+            (nf, nloc, nall),
+        )
+        # keep neighbors within rcut, dropping: the self extended atom (i==j; a periodic
+        # IMAGE of i has j!=i and is kept), virtual neighbors, and virtual centers.
+        not_self = j_grid != i_grid
+        vir_nei = xp.broadcast_to((extended_atype < 0)[:, None, :], (nf, nloc, nall))
+        vir_cen = xp.broadcast_to((atype < 0)[:, :, None], (nf, nloc, nall))
+        keep_mask = (
+            (dist <= rcut) & not_self & xp.logical_not(vir_nei) & xp.logical_not(vir_cen)
+        )
+        keep = xp.reshape(xp.nonzero(xp.reshape(keep_mask, (-1,)))[0], (-1,))
+        ff_k = xp.take(xp.reshape(ff_grid, (-1,)), keep, axis=0)
+        dst_local = xp.take(xp.reshape(i_grid, (-1,)), keep, axis=0)  # local center
+        j_ext = xp.take(xp.reshape(j_grid, (-1,)), keep, axis=0)  # extended neighbor
+        edge_vec = xp.take(xp.reshape(diff, (nf * nloc * nall, 3)), keep, axis=0)
     # cross-frame neighbor-owner gather via flat (frame * nall + idx)
     map_flat = xp.reshape(mapping, (nf * nall,))
     src_local = xp.take(map_flat, ff_k * nall + j_ext, axis=0)

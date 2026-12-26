@@ -311,9 +311,13 @@ def _bwd2_fake(
 @cache
 def _register_ops() -> None:
     """Register the fake implementations the compile pipeline requires once."""
-    torch.library.register_fake("deepmd::sezm_so2_value_fwd")(_fwd_fake)
-    torch.library.register_fake("deepmd::sezm_so2_value_bwd")(_bwd_fake)
-    torch.library.register_fake("deepmd::sezm_so2_value_bwd2")(_bwd2_fake)
+    for op_name, fn in (
+        ("deepmd::sezm_so2_value_fwd", _fwd_fake),
+        ("deepmd::sezm_so2_value_bwd", _bwd_fake),
+        ("deepmd::sezm_so2_value_bwd2", _bwd2_fake),
+    ):
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(op_name, "Meta"):
+            torch.library.register_fake(op_name)(fn)
 
 
 def ensure_registered() -> None:

@@ -713,32 +713,8 @@ class EnvironmentInitialEmbedding(NativeOP):
         g = self.g_layer2(self.g_layer1(g_input))  # (E, embed_dim)
 
         # === Step 3. Aggregate outer product by destination node ===
-        # outer = r_tilde[:, :, None] * g[:, None, :], einsum "ei,ej->eij".
-        outer = r_tilde[:, :, None] * g[:, None, :]  # (E, coord_dim, embed_dim)
-        outer_flat = xp.reshape(
-            outer, (n_edge, self.coord_dim * self.embed_dim)
-        )  # (E, coord_dim*embed_dim)
-        # Destination scatter-add over ``dst`` (pt ``index_add_``), applied after
-        # the validity masking below. Layout-agnostic: correct for the padded
-        # ``call`` (row-major ``dst`` keeps the accumulation order identical to a
-        # sum over the ``nnei`` axis, hence bit-exact) and for the graph-native
-        # ``call_graph`` route (arbitrary ``dst`` order and per-node degree).
-        edge_mask = edge_cache.edge_mask
-        if edge_mask is not None:
-            outer_flat = outer_flat * xp.astype(
-                xp.reshape(edge_mask, (n_edge, 1)), outer_flat.dtype
-            )
-        env_agg = xp_add_at(
-            xp.zeros(
-                (n_nodes, self.coord_dim * self.embed_dim),
-                dtype=outer_flat.dtype,
-                device=array_api_compat.device(outer_flat),
-            ),
-            dst,
-            outer_flat,
-        )  # (N, coord_dim*embed_dim)
-        env_agg = xp.reshape(
-            env_agg, (n_nodes, self.coord_dim, self.embed_dim)
+        env_agg = self._aggregate_outer_graph(
+            r_tilde, g, edge_cache, n_nodes
         )  # (N, coord_dim, embed_dim)
 
         # === Step 4. Smooth normalization by envelope-squared degree ===
@@ -824,6 +800,33 @@ class EnvironmentInitialEmbedding(NativeOP):
             self.g_layer2.b = np.asarray(variables["g_layer2.bias"], dtype=prec)
         if self.spin_flags is not None:
             self.spin_scale = np.asarray(variables["spin_scale"], dtype=prec)
+
+    def _aggregate_outer_graph(
+        self,
+        r_tilde: Array,
+        g: Array,
+        edge_cache: EdgeFeatureCache,
+        n_nodes: int,
+    ) -> Array:
+        xp = array_api_compat.array_namespace(r_tilde, g)
+        n_edge = r_tilde.shape[0]
+        outer = r_tilde[:, :, None] * g[:, None, :]
+        outer_flat = xp.reshape(outer, (n_edge, self.coord_dim * self.embed_dim))
+        edge_mask = edge_cache.edge_mask
+        if edge_mask is not None:
+            outer_flat = outer_flat * xp.astype(
+                xp.reshape(edge_mask, (n_edge, 1)), outer_flat.dtype
+            )
+        env_agg = xp_add_at(
+            xp.zeros(
+                (n_nodes, self.coord_dim * self.embed_dim),
+                dtype=outer_flat.dtype,
+                device=array_api_compat.device(outer_flat),
+            ),
+            edge_cache.dst,
+            outer_flat,
+        )
+        return xp.reshape(env_agg, (n_nodes, self.coord_dim, self.embed_dim))
 
     def serialize(self) -> dict[str, Any]:
         return {

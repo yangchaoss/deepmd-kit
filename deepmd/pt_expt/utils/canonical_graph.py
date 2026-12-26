@@ -158,6 +158,8 @@ def validate_canonical_graph_shapes(
 
 def canonical_graph_from_neighbor_graph(
     graph: NeighborGraph,
+    *,
+    validate: bool = True,
 ) -> CanonicalGraph:
     """Convert a compact generic graph into the source-only deployment contract.
 
@@ -165,6 +167,8 @@ def canonical_graph_from_neighbor_graph(
     ----------
     graph
         Destination-major graph whose physical edges form a valid prefix.
+    validate
+        Whether to validate CSR counts and edge_mask invariants via host sync.
 
     Returns
     -------
@@ -187,15 +191,32 @@ def canonical_graph_from_neighbor_graph(
     if graph.n_local is None:
         raise ValueError("canonical deployment requires explicit owned-node counts")
 
-    physical_edge_count = int(graph.destination_row_ptr[-1].item())
-    if int(graph.source_row_ptr[-1].item()) != physical_edge_count:
-        raise ValueError("destination/source CSR physical edge counts differ")
-    if physical_edge_count > graph.edge_index.shape[1]:
-        raise ValueError("CSR physical edge count exceeds edge storage")
-    if not bool(torch.all(graph.edge_mask[:physical_edge_count]).item()):
-        raise ValueError("canonical deployment requires all physical edges active")
-    if bool(torch.any(graph.edge_mask[physical_edge_count:]).item()):
-        raise ValueError("canonical deployment guards must form an inactive suffix")
+    if validate:
+        physical_edge_count, src_edge_count = (
+            torch.stack([graph.destination_row_ptr[-1], graph.source_row_ptr[-1]])
+            .cpu()
+            .tolist()
+        )
+        if src_edge_count != physical_edge_count:
+            raise ValueError("destination/source CSR physical edge counts differ")
+        if physical_edge_count > graph.edge_index.shape[1]:
+            raise ValueError("CSR physical edge count exceeds edge storage")
+        all_phys, any_guard = (
+            torch.stack(
+                [
+                    torch.all(graph.edge_mask[:physical_edge_count]),
+                    torch.any(graph.edge_mask[physical_edge_count:]),
+                ]
+            )
+            .cpu()
+            .tolist()
+        )
+        if not all_phys:
+            raise ValueError("canonical deployment requires all physical edges active")
+        if any_guard:
+            raise ValueError("canonical deployment guards must form an inactive suffix")
+    else:
+        physical_edge_count = int(graph.destination_row_ptr[-1].item())
 
     node_count = graph.destination_row_ptr.shape[0] - 1
 

@@ -407,11 +407,19 @@ class PTExptTrainEntrypoint(AbstractTrainEntrypoint):
         """Initialize pt_expt distributed training when launched by torchrun/srun."""
         self._owns_process_group = False
         if os.environ.get("LOCAL_RANK") is not None:
+            import torch
             import torch.distributed as dist
 
             if dist.is_available() and dist.is_initialized():
                 return
-            dist.init_process_group(backend="cuda:nccl,cpu:gloo")
+            has_musa = hasattr(torch, "musa") and torch.musa.is_available()
+            device_type = "musa" if has_musa else "cuda"
+            backend = "musa:mccl,cpu:gloo" if has_musa else "cuda:nccl,cpu:gloo"
+            if has_musa or torch.cuda.is_available():
+                torch.get_device_module(device_type).set_device(
+                    int(os.environ["LOCAL_RANK"])
+                )
+            dist.init_process_group(backend=backend)
             self._owns_process_group = True
 
     def teardown_run(

@@ -55,6 +55,21 @@ def test_torch_211_inference_keeps_default_cpp_parallelism(monkeypatch) -> None:
     assert "cpp.dynamic_threads" not in inference_options
 
 
+def test_compile_version_minimum_accepts_torch_29_and_newer(monkeypatch) -> None:
+    monkeypatch.setattr(compile_compat, "_torch_release", lambda: (2, 9))
+    compile_compat.check_compile_torch_version(minimum_version=(2, 9))
+
+    monkeypatch.setattr(compile_compat, "_torch_release", lambda: (2, 10))
+    compile_compat.check_compile_torch_version(minimum_version=(2, 9))
+
+
+def test_compile_version_minimum_rejects_older_torch(monkeypatch) -> None:
+    monkeypatch.setattr(compile_compat, "_torch_release", lambda: (2, 8))
+
+    with pytest.raises(RuntimeError, match="requires PyTorch >= 2.9"):
+        compile_compat.check_compile_torch_version(minimum_version=(2, 9))
+
+
 def test_inductor_kernels_write_separate_output_buffers() -> None:
     """Generated kernels write separate output buffers instead of an input."""
 

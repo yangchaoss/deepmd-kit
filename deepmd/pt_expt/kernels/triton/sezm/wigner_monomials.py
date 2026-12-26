@@ -58,6 +58,16 @@ except ImportError:  # pragma: no cover - exercised only without triton
     WIGNER_MONOMIALS_TRITON_AVAILABLE = False
 
 _BLOCK_EDGES = 256
+_EXPONENT_TABLE_CACHE: dict[tuple[tuple[int, ...], torch.device], Tensor] = {}
+
+
+def _get_exponent_table(exponents: list[int], device: torch.device) -> Tensor:
+    key = (tuple(exponents), device)
+    cached = _EXPONENT_TABLE_CACHE.get(key)
+    if cached is None:
+        cached = torch.tensor(exponents, dtype=torch.int32, device=device)
+        _EXPONENT_TABLE_CACHE[key] = cached
+    return cached
 
 
 # ======================================================================
@@ -405,7 +415,7 @@ def _second_order_impl(
     grad_q = torch.zeros_like(q)
     if type(n_edge) is int and n_edge == 0:
         return grad_grad_out, grad_q
-    exponent_table = torch.tensor(exponents, dtype=torch.int32, device=q.device)
+    exponent_table = _get_exponent_table(exponents, q.device)
     block_e = 16
     block_mono = 32
     wrap_triton(_monomials_bwd2_kernel)[

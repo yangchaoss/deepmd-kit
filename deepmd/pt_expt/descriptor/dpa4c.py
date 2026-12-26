@@ -303,12 +303,16 @@ class DescrptDPA4C(DescrptDPA4CDP):
         """
         autocast = (
             self.spin is None
-            and graph.edge_vec.device.type == "cuda"
+            and graph.edge_vec.device.type in ("cuda", "musa")
             and (self.use_amp if self.training else self.use_amp_infer)
         )
         if not autocast:
             return super().build_edge_features(graph, *args)
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+        with torch.autocast(
+            device_type=graph.edge_vec.device.type,
+            dtype=torch.bfloat16,
+            enabled=True,
+        ):
             features = super().build_edge_features(graph, *args)
         dtype = graph.edge_vec.dtype
         return tuple(
